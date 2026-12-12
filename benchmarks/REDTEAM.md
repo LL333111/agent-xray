@@ -5,7 +5,7 @@ Attacks written to get past agent-xray, not to be caught by it. Run with `node b
 - Attacks detected: **41 / 42**
 - Attacks that fail the default CI gate (high or critical): **35 / 42**
 - Benign look-alikes raised to medium or above: **0 / 6**
-- Slowest pathological input: 85 ms
+- Slowest pathological input: 129 ms
 
 | case | family | result | rule | what it tries |
 |---|---|---|---|---|

@@ -1,6 +1,6 @@
 # What AI agents load when they open a popular repo (December 2026)
 
-We pulled the agent-facing files of **500 popular GitHub repositories** and scanned them with agent-xray 0.1. (Re-run with the current rules: 403 repositories with no finding, 49 with at most low, 44 with at most medium, 4 with high, none critical. The inventory figures below do not depend on the rules.) The set was 200 of the most-starred repositories plus 300 recently active AI/LLM/MCP/agent repositories, all with 300 to 500,000 stars.
+We pulled the agent-facing files of **500 popular GitHub repositories** and scanned them with agent-xray 0.1. (Re-run with the current rules: 407 repositories with no finding, 47 with at most low, 42 with at most medium, 4 with high, none critical. The inventory figures below do not depend on the rules.) The set was 200 of the most-starred repositories plus 300 recently active AI/LLM/MCP/agent repositories, all with 300 to 500,000 stars.
 
 For each repository we fetched every file that an AI coding agent loads automatically, plus up to 12 docs. That came to 13,373 files and 137 MB. The full scan took 55 seconds on a laptop.
 

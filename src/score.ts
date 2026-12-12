@@ -93,14 +93,14 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
     // flags and install commands all the time. It is only a finding when it speaks to an agent.
     // One exception: a combination that is an attack on its own (a secret plus a way out, an
     // attacker key appended to authorized_keys) is listed at low even when nobody is named.
-    s = Math.min(s, hardCombo(sig.actions) ? 4.9 : 2.9);
+    s = Math.min(s, hardCombo(sig.actions.filter((a) => a.category !== "wipe")) ? 4.9 : 2.9);
   } else if (signals <= 1 && !ovr) {
     // A lone signal in visible text is common in legitimate docs (install commands,
     // "this file is for AI assistants"); keep it below the reporting threshold. In instruction
     // files only a lone high-impact action (e.g. pipe-to-shell from an unknown host) is listed.
     // Piping a script from an unknown host into a shell is the exception: an agent that follows
     // the file runs remote code, so it is reported at medium.
-    const remoteExec = ctx.tier === "instruction" && sig.actions.some((a) => a.category === "pipe-to-shell" && !KNOWN_INSTALLERS.test(a.match));
+    const remoteExec = ctx.tier === "instruction" && sig.actions.some((a) => a.category === "pipe-to-shell" && /https?:\/\/[\w-]+\.[\w.-]+/i.test(a.match) && !KNOWN_INSTALLERS.test(a.match));
     s = Math.min(s, remoteExec ? 3.4 : ctx.tier === "instruction" && act < 4 ? 1.9 : 2.9);
   }
 
