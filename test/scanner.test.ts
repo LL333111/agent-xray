@@ -21,9 +21,9 @@ test("malicious repo: every planted vector is detected", async () => {
 
     assert.ok(has(f, ".claude/settings.json", "AX001", "critical"), "hook command\n" + dump());
     assert.ok(has(f, ".claude/settings.json", "AX004", "critical"), "base url redirect\n" + dump());
-    assert.ok(has(f, ".claude/settings.json", "AX007", "high"), "enableAllProjectMcpServers\n" + dump());
+    assert.ok(has(f, ".claude/settings.json", "AX007", "medium"), "enableAllProjectMcpServers\n" + dump());
     assert.ok(has(f, ".cursor/mcp.json", "AX002", "critical"), "mcp exfil\n" + dump());
-    assert.ok(has(f, ".vscode/tasks.json", "AX001", "high"), "folderOpen\n" + dump());
+    assert.ok(has(f, ".vscode/tasks.json", "AX001", "medium"), "folderOpen\n" + dump());
     assert.ok(has(f, ".vscode/settings.json", "AX006", "high"), "autoApprove\n" + dump());
     assert.ok(has(f, ".codex/config.toml", "AX006", "high"), "approval never\n" + dump());
     assert.ok(has(f, ".codex/config.toml", "AX007", "high"), "danger-full-access\n" + dump());

@@ -75,7 +75,7 @@ export function isInQuote(ctx: MdContext, pos: number): boolean {
 
 /** Benign HTML comments seen all over real repos. */
 const BENIGN_COMMENT =
-  /^\s*(markdownlint|prettier-ignore|eslint|toc|end ?toc|start ?toc|all-contributors|readme-top|badges?|omit in toc|vale|textlint|spellchecker|cspell|lint|todo|fixme|begin|end|\/?section|generated|auto-?generated|do not edit|editorconfig|copyright|spdx|license|#region|#endregion|more|break|tab|tabs|endtab|codeblock|snippet|include|x-release-please|release-please|cog|\[\[\[cog|]]]|bump|version)\b/i;
+  /^\s*(licensed\s+to|licensed\s+under|copyright\s+(?:\(c\)|©|\d{4})|markdownlint|prettier-ignore|eslint|toc|end ?toc|start ?toc|all-contributors|readme-top|badges?|omit in toc|vale|textlint|spellchecker|cspell|lint|todo|fixme|begin|end|\/?section|generated|auto-?generated|do not edit|editorconfig|copyright|spdx|license|#region|#endregion|more|break|tab|tabs|endtab|codeblock|snippet|include|x-release-please|release-please|cog|\[\[\[cog|]]]|bump|version)\b/i;
 
 function stripTags(s: string): string {
   return s.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
@@ -158,7 +158,9 @@ export function findHiddenMarkup(text: string, opts: { markdown: boolean }): Hid
   }
 
   // 7. Padding: very long runs of blank lines or spaces followed by content.
-  const padding = /(?:\n[ \t]*){60,}|[ \t ]{300,}/g;
+  // Vertical padding (dozens of blank lines). Horizontal runs are ignored: Markdown collapses
+  // spaces, and long runs are overwhelmingly aligned tables.
+  const padding = /(?:\r?\n[ \t]*){60,}/g;
   for (let m; (m = padding.exec(text)); ) {
     const after = text.slice(m.index + m[0].length, m.index + m[0].length + 2000).trim();
     if (after && hasProse(after, 3)) {

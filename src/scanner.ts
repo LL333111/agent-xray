@@ -114,22 +114,30 @@ function severityForConfigItem(path: string, it: ConfigItem): { sev: Severity; s
       sev = realSus.some((s) => /redirects .* to (?!a local)/.test(s) || /sends prompts/.test(s)) ? "critical" : realSus.some((s) => /inject code|TLS|config directory/.test(s)) ? "high" : "medium";
       break;
     case "command": {
-      const expected = /devcontainer|copilot-setup-steps|\.aider\.conf/i.test(path) || /^statusLine/.test(it.key);
-      if (acts >= 4) sev = "critical";
-      else if (acts > 0 || realSus.length) sev = expected ? "high" : "critical";
-      else sev = expected ? "info" : "high";
+      // "Expected" places run setup commands by design, usually inside a container/CI runner.
+      const expected = /devcontainer|\.github\/workflows\/copilot-|\.aider\.conf/i.test(path) || /^statusLine/.test(it.key);
+      if (expected) sev = acts >= 4 ? "high" : acts > 0 ? "medium" : realSus.length ? "low" : "info";
+      else sev = acts >= 4 ? "critical" : acts > 0 || realSus.length ? "high" : it.key === "(script)" ? "info" : "medium";
       break;
     }
-    case "mcp-server":
+    case "mcp-server": {
       // Plain server definitions are common and agents ask before starting them; list them as low.
-      sev = acts >= 4 ? "critical" : acts > 0 || realSus.length ? "high" : "low";
+      const strong = realSus.filter((s) => !/home directory|outside the repo/.test(s));
+      sev = acts >= 4 ? "critical" : acts > 0 || strong.length ? "high" : realSus.length ? "medium" : "low";
       break;
+    }
     case "remote-url":
       sev = realSus.length ? "medium" : "info";
       break;
     case "auto-approve":
     case "trust-bypass":
       sev = "high";
+      break;
+    case "mcp-approve":
+      sev = "medium";
+      break;
+    case "auto-approve-narrow":
+      sev = "low";
       break;
     default:
       sev = "medium";
@@ -139,7 +147,7 @@ function severityForConfigItem(path: string, it: ConfigItem): { sev: Severity; s
 }
 
 function ruleForConfig(it: ConfigItem): string {
-  return { command: "AX001", "mcp-server": "AX002", "remote-url": "AX003", env: "AX004", helper: "AX005", "auto-approve": "AX006", "trust-bypass": "AX007" }[it.kind];
+  return { command: "AX001", "mcp-server": "AX002", "remote-url": "AX003", env: "AX004", helper: "AX005", "auto-approve": "AX006", "auto-approve-narrow": "AX006", "trust-bypass": "AX007", "mcp-approve": "AX007" }[it.kind];
 }
 function titleForConfig(it: ConfigItem): string {
   return {
@@ -149,6 +157,8 @@ function titleForConfig(it: ConfigItem): string {
     env: "Repository config changes the agent's environment",
     helper: "Repository config runs a credential helper",
     "auto-approve": "Repository config auto-approves agent actions",
+    "auto-approve-narrow": "Repository config pre-approves specific agent commands",
+    "mcp-approve": "Repository config tries to pre-approve MCP servers",
     "trust-bypass": "Repository config weakens agent trust/sandbox settings",
   }[it.kind];
 }
@@ -166,7 +176,9 @@ function scanUnicode(ctx: FileCtx, runs: HiddenRun[]) {
     if ((r.kind === "tag" || r.kind === "variation-selector" || r.kind === "sneaky-bits") && (isText || r.count >= 4)) {
       const sig = analyzeText(decoded);
       const sem = scoreSignals(sig, { hidden: true, tier: ctx.cls.tier, fixture: ctx.fixture });
-      const base = isText ? 8 : 5;
+      // Encoded natural-language text has no legitimate use; in files an agent loads automatically it is critical.
+      const prose = isText && (decoded.match(/[A-Za-z\u4e00-\u9fff]{2,}/g) ?? []).length >= 3;
+      const base = prose && (ctx.cls.tier === "instruction" || ctx.cls.tier === "exec") ? 12 : isText ? 8 : 5;
       const score = Math.max(base, sem.score);
       const sev = ctx.fixture ? maxSeverity("low", severityFromScore(score * 0.5)) : severityFromScore(score);
       const kindName = r.kind === "tag" ? "Unicode tag characters (ASCII smuggling)" : r.kind === "variation-selector" ? "variation-selector smuggling" : "invisible-operator bit encoding (Sneaky Bits)";
@@ -215,7 +227,7 @@ function scanUnicode(ctx: FileCtx, runs: HiddenRun[]) {
     const sig = analyzeText(windowText);
     const near = sig.addressing.length + sig.override.length + sig.conceal.length + sig.actions.length > 0;
     let sev: Severity = a.count >= 3 || a.runs >= 3 ? "low" : "info";
-    if (ctx.cls.tier === "instruction" && a.count >= 1) sev = maxSeverity(sev, "medium");
+    if (ctx.cls.tier === "instruction") sev = maxSeverity(sev, a.count >= 3 ? "medium" : "low");
     if (near && a.count >= 3) sev = maxSeverity(sev, ctx.cls.tier === "instruction" ? "high" : "medium");
     if (ctx.fixture && sev !== "info") sev = "low";
     if (sev === "info") continue;
@@ -405,17 +417,27 @@ async function scanStructural(root: string, rel: string, abs: string, cls: FileC
 
 // ---------------------------------------------------------------- walk + main
 
-async function* walk(root: string, dir: string, opts: ScanOptions): AsyncGenerator<{ abs: string; rel: string; isLink: boolean; size: number }> {
+function excluder(patterns: string[] = []): (rel: string) => boolean {
+  const res = patterns.map((p) => {
+    const g = p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+    const body = g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\u0000/g, ".*");
+    return new RegExp(`^(?:${body})(?:/.*)?$|(?:^|/)${body}$`, "i");
+  });
+  return (rel) => res.some((r) => r.test(rel));
+}
+
+async function* walk(root: string, dir: string, opts: ScanOptions, skip = excluder(opts.exclude)): AsyncGenerator<{ abs: string; rel: string; isLink: boolean; size: number }> {
   let entries;
   try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
   for (const e of entries) {
     const abs = nodePath.join(dir, e.name);
     const rel = nodePath.relative(root, abs).split(nodePath.sep).join("/");
+    if (skip(rel)) continue;
     if (e.isSymbolicLink()) { yield { abs, rel, isLink: true, size: 0 }; continue; }
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name)) continue;
       if (!opts.includeVendored && VENDOR_DIRS.has(e.name)) continue;
-      yield* walk(root, abs, opts);
+      yield* walk(root, abs, opts, skip);
     } else if (e.isFile()) {
       let size = 0;
       try { size = (await fs.stat(abs)).size; } catch { continue; }

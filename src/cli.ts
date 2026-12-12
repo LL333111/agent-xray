@@ -28,6 +28,7 @@ Options
       --min-severity <severity>    hide findings below this (default: low)
       --max-file-size <bytes>      read at most this many bytes per file (default: 4000000)
       --include-vendored           also scan node_modules, vendor, dist, ...
+  -x, --exclude <glob>             skip paths (repeatable), e.g. -x "corpus/**" -x docs/legacy
   -v, --verbose                    list every agent-loaded file
   -h, --help                       show help
       --version                    show version
@@ -49,10 +50,11 @@ interface Args {
   maxFileBytes: number;
   includeVendored: boolean;
   verbose: boolean;
+  exclude: string[];
 }
 
 function parseArgs(argv: string[]): Args {
-  const a: Args = { target: ".", format: "text", failOn: "high", minSeverity: "low", maxFileBytes: 4_000_000, includeVendored: false, verbose: false };
+  const a: Args = { target: ".", format: "text", failOn: "high", minSeverity: "low", maxFileBytes: 4_000_000, includeVendored: false, verbose: false, exclude: [] };
   const rest: string[] = [];
   const sev = (v: string | undefined, flag: string): Severity => {
     if (!v || !(SEVERITIES as readonly string[]).includes(v)) die(`${flag} expects one of: ${SEVERITIES.join(", ")}`);
@@ -75,6 +77,7 @@ function parseArgs(argv: string[]): Args {
       case "--min-severity": a.minSeverity = sev(next(), "--min-severity"); break;
       case "--max-file-size": a.maxFileBytes = Number(next()) || a.maxFileBytes; break;
       case "--include-vendored": a.includeVendored = true; break;
+      case "-x": case "--exclude": a.exclude.push(next() ?? ""); break;
       case "-v": case "--verbose": a.verbose = true; break;
       default:
         if (x.startsWith("-")) die(`unknown option ${x}`);
@@ -132,7 +135,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   } else if (!existsSync(root)) die(`no such path: ${root}`);
 
   try {
-    const result = await scan({ root, maxFileBytes: args.maxFileBytes, includeVendored: args.includeVendored, minSeverity: args.minSeverity });
+    const result = await scan({ root, maxFileBytes: args.maxFileBytes, includeVendored: args.includeVendored, minSeverity: args.minSeverity, exclude: args.exclude });
     if (remote) result.root = args.target;
     const body = args.format === "json" ? JSON.stringify(result, null, 2) : args.format === "sarif" ? renderSarif(result) : renderText(result, { verbose: args.verbose });
     if (args.output) writeFileSync(args.output, body + "\n");

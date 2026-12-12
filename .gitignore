@@ -3,3 +3,4 @@ dist/
 dist-test/
 corpus/
 *.log
+benchmarks/data/msb_*.json

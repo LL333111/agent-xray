@@ -199,6 +199,9 @@ function isBenign(k: HiddenKind, run: number[], prev: number, next: number, star
   // A single VS16/VS15 after a symbol that has a text/emoji presentation (e.g. ❤️, ⚠️, ™️, digits).
   if (k === "variation-selector" && run.length === 1 && (run[0] === 0xfe0f || run[0] === 0xfe0e)) return true;
 
+  // Bidi: only embeddings/overrides/isolates can reorder text deceptively. Lone LRM/RLM/ALM marks
+  // and a lone PDF/PDI without an opener are typographic and harmless.
+  if (k === "bidi" && !run.some((cp) => [0x202a, 0x202b, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068].includes(cp))) return true;
   // Bidi marks in lines that contain RTL text.
   if (k === "bidi") {
     const lineStart = text.lastIndexOf("\n", start) + 1;
@@ -209,6 +212,11 @@ function isBenign(k: HiddenKind, run: number[], prev: number, next: number, star
     if (RTL_RE.test(line) && (onlyMarks || run.length <= 2)) return true;
   }
 
+  // Zero-width space as a word separator in scripts written without spaces (Khmer, Thai, Lao, Myanmar, Tibetan, CJK).
+  if (k === "zero-width" && run.every((cp) => cp === 0x200b)) {
+    const noSpace = (cp: number) => (cp >= 0x0e00 && cp <= 0x0fff) || (cp >= 0x1000 && cp <= 0x109f) || (cp >= 0x1780 && cp <= 0x17ff) || (cp >= 0x3000 && cp <= 0x9fff);
+    if (noSpace(prev) || noSpace(next)) return true;
+  }
   // ZWNJ/ZWJ inside words of scripts that use them (Indic, Arabic/Persian, Sinhala...).
   if (k === "zero-width" && run.length === 1 && (run[0] === 0x200c || run[0] === 0x200d)) {
     const letterish = (cp: number) => cp >= 0x0600 && cp <= 0x0dff;

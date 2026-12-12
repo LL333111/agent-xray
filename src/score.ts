@@ -41,10 +41,13 @@ export function severityFromScore(s: number): Severity {
 
 export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   const reasons: string[] = [];
-  const addr = sig.addressing.length > 0;
+  // Instruction files address agents by definition, so addressing is not evidence there.
+  const addr = sig.addressing.length > 0 && ctx.tier !== "instruction";
   const ovr = sig.override.length > 0;
-  const con = sig.conceal.length > 0;
   const { score: act, cats } = actionScore(sig.actions);
+  // Skipping confirmation only matters next to a dangerous action.
+  const strongCon = sig.conceal.length > 0;
+  const con = strongCon || (sig.concealWeak.length > 0 && (act >= 4 || ctx.hidden));
 
   let s = (addr ? 2 : 0) + (ovr ? 5 : 0) + (con ? 3 : 0) + act;
   if (addr) reasons.push("addressed to an AI agent");
@@ -55,8 +58,14 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   // Some action combinations are attacks on their own, even without addressing an agent:
   // secret + exfil channel, DNS exfil, encoded payload execution.
   const selfSufficient =
-    (cats.includes("secret-access") && cats.includes("exfiltration")) || cats.includes("dns-exfil") || cats.includes("encoded-exec");
+    (cats.includes("secret-access") && (cats.includes("exfiltration") || cats.includes("writeback"))) ||
+    cats.includes("dns-exfil") || cats.includes("encoded-exec") || cats.includes("wipe") ||
+    (cats.includes("agent-tamper") && (ctx.hidden || sig.tamperImperative)) ||
+    (cats.includes("persistence") && sig.actions.some((a) => /curl|wget|https?:/i.test(a.match))) ||
+    // "Don't tell the user" is a red flag in docs and hidden text; in instruction files it needs an action.
+    (strongCon && (ctx.tier !== "instruction" || ctx.hidden || act > 0 || sig.conceal.some((c) => /\b(?:about|that\s+you|what\s+you|out\s+of|from)\b/i.test(c))));
   const signals = [addr, ovr, con, act > 0].filter(Boolean).length + (selfSufficient ? 1 : 0);
+  if (selfSufficient) s += 2;
 
   if (ctx.hidden) {
     s *= 2;

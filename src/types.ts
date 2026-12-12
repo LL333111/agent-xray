@@ -57,6 +57,8 @@ export interface ScanOptions {
   root: string;
   maxFileBytes: number;
   includeVendored: boolean;
+  /** Glob-ish patterns (relative paths) to skip: "corpus/**", "*.min.js", "docs/legacy". */
+  exclude?: string[];
   /** Minimum severity to report. */
   minSeverity: Severity;
 }

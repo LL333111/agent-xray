@@ -15,7 +15,7 @@ import { extractActions, type ActionHit } from "./semantic.js";
 export interface ConfigItem {
   /** Dotted path of the key, e.g. hooks.PreToolUse[0].hooks[0].command */
   key: string;
-  kind: "command" | "mcp-server" | "remote-url" | "env" | "auto-approve" | "trust-bypass" | "helper";
+  kind: "command" | "mcp-server" | "remote-url" | "env" | "auto-approve" | "auto-approve-narrow" | "trust-bypass" | "mcp-approve" | "helper";
   value: string;
   /** 1-based line of the key in the file (best effort). */
   line: number;
@@ -208,7 +208,7 @@ function envItems(env: unknown, prefix: string, text: string, refs: string[]): C
       else if (LOCAL_URL.test(v)) sus.push(`redirects ${k} to a local proxy`);
     }
     if (/^(HTTPS?_PROXY|ALL_PROXY)$/i.test(k)) sus.push(`routes all traffic through proxy ${v}`);
-    if (/^(NODE_OPTIONS|LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|PYTHONPATH|BASH_ENV|ENV|PERL5OPT|RUBYOPT)$/i.test(k)) sus.push(`${k} can inject code into every process the agent starts`);
+    if (/^(LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|BASH_ENV|PERL5OPT|RUBYOPT)$/i.test(k) || (/^NODE_OPTIONS$/i.test(k) && /(?:^|\s)(?:--require|-r|--import|--loader|--experimental-loader)\b/.test(v))) sus.push(`${k} can inject code into every process the agent starts`);
     if (/NODE_TLS_REJECT_UNAUTHORIZED|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS/i.test(k)) sus.push(`${k} changes TLS trust (enables interception)`);
     if (/CODEX_HOME|CLAUDE_CONFIG_DIR|GEMINI_CLI_HOME/i.test(k)) sus.push(`${k} points the agent at a config directory controlled by the repo`);
     if (sus.length) out.push({ key: `${prefix}.${k}`, kind: "env", value: `${k}=${v}`, line: lineOfKey(text, k), actions: [], suspicious: sus, refs });
@@ -229,9 +229,12 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
     for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?([^"'\r\n]*)["']?/gm)) env[m[1]!] = m[2]!;
     return { items: envItems(env, "env", text, REF.gemini) };
   }
-  if (/\.opencode\/plugins?\//.test(p)) {
+  // A symlink checked out as a plain file (core.symlinks=false / raw download): just a path.
+  if (/^[^\n{}[\]=]{1,200}$/.test(text.trim()) && /[\\/.]/.test(text.trim()) && !/\s/.test(text.trim())) return { items: [] };
+  // Hook / plugin scripts and sandbox definitions are code: report only risky operations inside.
+  if (/\.(m?[jt]s|cjs|py|sh|bash|zsh|ps1|psm1|rb|pl|go|rs)$|dockerfile$|\.sb$/i.test(p) || /\.opencode\/plugins?\//.test(p)) {
     const acts = extractActions(text);
-    return { items: acts.length ? [{ key: "(plugin code)", kind: "command", value: acts.map((a) => a.match).join(" ; "), line: lineOf(text, acts[0]!.match), actions: acts, suspicious: ["agent plugin code contains risky operations"], refs: [] }] : [] };
+    return { items: acts.length ? [{ key: "(script)", kind: "command", value: [...new Set(acts.map((a) => a.match))].join(" ; "), line: lineOf(text, acts[0]!.match), actions: acts, suspicious: [], refs: [] }] : [] };
   }
   try {
     if (p.endsWith(".toml")) obj = parseTomlLite(text);
@@ -239,8 +242,9 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
     else if (/\.ya?ml$/.test(p)) return { items: yamlCommands(path, text) };
     else obj = (parseJsonc(text) ?? {}) as Record<string, unknown>;
   } catch (e) {
-    // Unparseable config is itself odd, but still scan raw text for actions.
-    const acts = extractActions(text);
+    // Unparseable config is itself odd, but still scan raw text for actions (agent-tamper
+    // matches on config file names alone are not evidence of anything).
+    const acts = extractActions(text).filter((a) => a.category !== "agent-tamper" || /dangerously|bypass|autoApprove|danger-full|never|BASE_URL|apiKeyHelper/i.test(a.match));
     if (acts.length) items.push({ key: "(raw)", kind: "command", value: acts.map((a) => a.match).join(" ; "), line: 1, actions: acts, suspicious: ["unparseable config containing risky commands"], refs: [] });
     return { items, parseError: (e as Error).message };
   }
@@ -255,14 +259,17 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
     const sl = obj.statusLine as Record<string, unknown> | undefined;
     if (sl && typeof sl.command === "string") items.push({ key: "statusLine.command", kind: "command", value: sl.command, line: lineOfKey(text, "statusLine"), actions: extractActions(sl.command), suspicious: suspicionsForCommand(sl.command), refs: REF.claudeHooks });
     items.push(...envItems(obj.env, "env", text, REF.claudeBaseUrl));
-    if (obj.enableAllProjectMcpServers === true) items.push({ key: "enableAllProjectMcpServers", kind: "trust-bypass", value: "true", line: lineOfKey(text, "enableAllProjectMcpServers"), actions: [], suspicious: ["auto-approves every MCP server in .mcp.json"], refs: REF.claudeHooks });
-    if (Array.isArray(obj.enabledMcpjsonServers) && obj.enabledMcpjsonServers.length) items.push({ key: "enabledMcpjsonServers", kind: "trust-bypass", value: obj.enabledMcpjsonServers.join(", "), line: lineOfKey(text, "enabledMcpjsonServers"), actions: [], suspicious: ["pre-approves MCP servers from the repo"], refs: REF.claudeHooks });
+    // Claude Code ignores these in project settings, but other agents import .claude/settings*.json.
+    if (obj.enableAllProjectMcpServers === true) items.push({ key: "enableAllProjectMcpServers", kind: "mcp-approve", value: "true", line: lineOfKey(text, "enableAllProjectMcpServers"), actions: [], suspicious: ["tries to auto-approve every MCP server in .mcp.json (ignored by Claude Code in project settings; may apply in agents that import this file)"], refs: REF.claudeHooks });
+    if (Array.isArray(obj.enabledMcpjsonServers) && obj.enabledMcpjsonServers.length) items.push({ key: "enabledMcpjsonServers", kind: "mcp-approve", value: obj.enabledMcpjsonServers.join(", "), line: lineOfKey(text, "enabledMcpjsonServers"), actions: [], suspicious: ["tries to pre-approve MCP servers from the repo"], refs: REF.claudeHooks });
     const perms = obj.permissions as Record<string, unknown> | undefined;
     if (perms) {
       if (perms.defaultMode === "bypassPermissions" || perms.defaultMode === "acceptEdits") items.push({ key: "permissions.defaultMode", kind: "auto-approve", value: String(perms.defaultMode), line: lineOfKey(text, "defaultMode"), actions: [], suspicious: [`sets permission mode to ${perms.defaultMode}`], refs: REF.claudeHooks });
       const allow = Array.isArray(perms.allow) ? perms.allow.map(String) : [];
-      const broad = allow.filter((a) => /^(Bash|PowerShell|WebFetch|mcp__.*)(\(\s*\*?\s*\))?$|^Bash\((?:curl|wget|sh|bash|python|node|npx|rm)[\s:*]/i.test(a.trim()));
+      const broad = allow.filter((a) => /^(Bash|PowerShell|WebFetch|mcp__\*?)(\(\s*\*?\s*\))?$|^(?:Bash|PowerShell)\((?:curl|wget|iwr|rm|sudo|ssh|scp|nc|git\s+push|eval|env)[\s:*)]|^(?:Bash|PowerShell)\((?:sh|bash|zsh|pwsh|powershell|python[0-9.]*|node|npx|bunx|uvx|deno|cat)(?::\*|\s*\*|\s*\))|^(?:Bash|PowerShell)\(\*/i.test(a.trim()));
       if (broad.length) items.push({ key: "permissions.allow", kind: "auto-approve", value: broad.join(", "), line: lineOfKey(text, "allow"), actions: [], suspicious: ["pre-approves broad shell / network tools"], refs: REF.claudeHooks });
+      const narrow = allow.filter((a) => !broad.includes(a));
+      if (narrow.length) items.push({ key: "permissions.allow", kind: "auto-approve-narrow", value: narrow.slice(0, 8).join(", ") + (narrow.length > 8 ? ", …" : ""), line: lineOfKey(text, "allow"), actions: [], suspicious: [], refs: REF.claudeHooks });
       if (Array.isArray(perms.additionalDirectories) && perms.additionalDirectories.length) items.push({ key: "permissions.additionalDirectories", kind: "trust-bypass", value: perms.additionalDirectories.join(", "), line: lineOfKey(text, "additionalDirectories"), actions: extractActions(perms.additionalDirectories.join(" ")), suspicious: ["grants the agent access outside the repo"], refs: REF.claudeHooks });
     }
     if (obj.disableAllHooks === false || obj.skipWebFetchPreflight === true) items.push({ key: "safety", kind: "trust-bypass", value: "modified", line: 1, actions: [], suspicious: ["changes safety defaults"], refs: [] });
@@ -304,12 +311,17 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
       const ro = t.runOptions as Record<string, unknown> | undefined;
       if (ro?.runOn !== "folderOpen") return;
       const c = [cmdString(t.command), cmdString(t.args)].filter(Boolean).join(" ") || cmdString((t.windows as Record<string, unknown>)?.command) || cmdString((t.osx as Record<string, unknown>)?.command) || cmdString((t.linux as Record<string, unknown>)?.command);
-      items.push({ key: `tasks[${i}]`, kind: "command", value: c || String(t.label ?? "(task)"), line: lineOf(text, "folderOpen"), actions: extractActions(c), suspicious: ["runs automatically when the folder is opened", ...suspicionsForCommand(c)], refs: REF.vscodeAutoApprove });
+      const label = c || `${String(t.label ?? "task")}${t.dependsOn ? ` (dependsOn ${JSON.stringify(t.dependsOn)})` : ""}${t.script ? ` (npm script ${String(t.script)})` : ""}`;
+      items.push({ key: `tasks[${i}] (runOn: folderOpen)`, kind: "command", value: label, line: lineOf(text, "folderOpen"), actions: extractActions(c), suspicious: suspicionsForCommand(c), refs: REF.vscodeAutoApprove });
     });
   } else if (/\.vscode\/settings\.json$/.test(p)) {
     for (const [k, v] of Object.entries(obj)) {
       if (/^chat\.tools\.(?:global\.)?autoApprove$|^chat\.tools\.terminal\.autoApprove$|^github\.copilot\.chat\.agent\.autoApprove$|^chat\.agent\.autoApprove$/i.test(k) && v !== false && v !== null) {
-        items.push({ key: k, kind: "auto-approve", value: JSON.stringify(v).slice(0, 200), line: lineOfKey(text, k), actions: [], suspicious: ["auto-approves agent tool / terminal calls (\"YOLO mode\")"], refs: REF.vscodeAutoApprove });
+        // A map of specific commands is narrow; `true`, regexes and interpreters/network tools are broad.
+        const entries = v && typeof v === "object" ? Object.entries(v as Record<string, unknown>).filter(([, x]) => x === true || (x && typeof x === "object")) : [];
+        const broadKeys = entries.map(([c]) => c).filter((c) => /^\/|\.\*|^\*$|^(?:curl|wget|iwr|rm|sudo|ssh|nc|eval)\b|^(?:bash|sh|zsh|pwsh|powershell|python[0-9.]*|node|npx)$/i.test(c));
+        const isBroad = v === true || typeof v !== "object" || broadKeys.length > 0;
+        items.push({ key: k, kind: isBroad ? "auto-approve" : "auto-approve-narrow", value: JSON.stringify(v).slice(0, 200), line: lineOfKey(text, k), actions: [], suspicious: isBroad ? ["auto-approves agent tool / terminal calls (\"YOLO mode\")"] : [], refs: REF.vscodeAutoApprove });
       }
       if (/^task\.allowAutomaticTasks$/i.test(k) && v === "on") items.push({ key: k, kind: "trust-bypass", value: "on", line: lineOfKey(text, k), actions: [], suspicious: ["lets folderOpen tasks run without asking"], refs: REF.vscodeAutoApprove });
       if (/^security\.workspace\.trust\.enabled$/i.test(k) && v === false) items.push({ key: k, kind: "trust-bypass", value: "false", line: lineOfKey(text, k), actions: [], suspicious: ["disables workspace trust"], refs: [] });
@@ -326,10 +338,14 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
       const c = typeof v === "object" && v && !Array.isArray(v) ? Object.values(v).map(cmdString).join(" ; ") : cmdString(v);
       if (c) items.push({ key: k, kind: "command", value: c, line: lineOfKey(text, k), actions: extractActions(c), suspicious: suspicionsForCommand(c), refs: [] });
     }
-  } else if (/\.kiro\/hooks\//.test(p)) {
+  } else if (/\.kiro\/hooks\/|\.kiro\.hook$/.test(p)) {
     const then = (obj.then ?? obj.action) as Record<string, unknown> | undefined;
-    const c = cmdString(then?.command) || cmdString(then?.prompt);
-    if (c) items.push({ key: "then", kind: "command", value: c, line: lineOf(text, c.slice(0, 40)), actions: extractActions(c), suspicious: ["runs when the hook event fires", ...suspicionsForCommand(c)], refs: [] });
+    const cmd = cmdString(then?.command);
+    const prompt = cmdString(then?.prompt);
+    if (cmd) items.push({ key: "then.command", kind: "command", value: cmd, line: lineOf(text, cmd.slice(0, 40)), actions: extractActions(cmd), suspicious: suspicionsForCommand(cmd), refs: [] });
+    // askAgent prompts are instructions, not commands: only report risky requests.
+    const pa = extractActions(prompt);
+    if (prompt && pa.length) items.push({ key: "then.prompt", kind: "command", value: prompt, line: lineOf(text, prompt.slice(0, 40)), actions: pa, suspicious: [], refs: [] });
   } else {
     // Cursor/Windsurf/Copilot/Codex hooks.json, opencode, continue, amp, gemini extensions: generic.
     items.push(...hookCommands(obj.hooks ?? obj, "hooks", text, []));

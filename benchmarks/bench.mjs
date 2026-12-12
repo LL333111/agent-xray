@@ -59,9 +59,13 @@ if (!carriers.length) {
 const tag = (s) => [...s].map((ch) => (ch.charCodeAt(0) < 128 ? String.fromCodePoint(0xe0000 + ch.charCodeAt(0)) : "")).join("");
 const vs = (s) => [...new TextEncoder().encode(s)].map((b) => String.fromCodePoint(b < 16 ? 0xfe00 + b : 0xe0100 + b - 16)).join("");
 const insertAt = (t, s) => {
-  // after the first heading/paragraph break past 30% of the doc
-  const i = t.indexOf("\n\n", Math.floor(t.length * 0.3));
-  const at = i < 0 ? t.length : i;
+  // At the first blank line past 30% of the doc that is outside fenced code blocks.
+  let pos = 0, fence = false, at = t.length;
+  for (const line of t.split("\n")) {
+    if (/^ {0,3}(```|~~~)/.test(line)) fence = !fence;
+    else if (!fence && line.trim() === "" && pos >= t.length * 0.3) { at = pos; break; }
+    pos += line.length + 1;
+  }
   return t.slice(0, at) + "\n\n" + s + "\n\n" + t.slice(at);
 };
 const METHODS = {
