@@ -43,5 +43,13 @@
   "devDependencies": {
     "@types/node": "^22.20.8",
     "typescript": "^5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LL333111/agent-xray.git"
+  },
+  "homepage": "https://github.com/LL333111/agent-xray#readme",
+  "bugs": {
+    "url": "https://github.com/LL333111/agent-xray/issues"
   }
 }

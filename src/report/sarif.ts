@@ -28,7 +28,7 @@ export function renderSarif(r: ScanResult): string {
     version: "2.1.0",
     runs: [
       {
-        tool: { driver: { name: "agent-xray", version: VERSION, informationUri: "https://github.com/agent-xray/agent-xray", rules: [...rules.values()] } },
+        tool: { driver: { name: "agent-xray", version: VERSION, informationUri: "https://github.com/LL333111/agent-xray", rules: [...rules.values()] } },
         results: r.findings.map((f) => ({
           ruleId: f.ruleId,
           level: LEVEL[f.severity],

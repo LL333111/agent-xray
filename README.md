@@ -111,7 +111,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: agent-xray/agent-xray@v0
+      - uses: LL333111/agent-xray@v0
         with: { fail-on: high }
       - uses: github/codeql-action/upload-sarif@v3
         if: always()

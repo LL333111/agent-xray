@@ -4,3 +4,4 @@ dist-test/
 corpus/
 *.log
 benchmarks/data/msb_*.json
+corpus.log
