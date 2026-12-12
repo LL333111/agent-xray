@@ -26,11 +26,16 @@ Kiro, OpenCode and Amp, in four places:
 ## Quick start
 
 ```bash
-npm install -g github:LL333111/agent-xray     # builds from source; needs Node 20+
+npx github:LL333111/agent-xray                                   # scan the current repo (Node 20+)
+npx github:LL333111/agent-xray https://github.com/owner/repo     # shallow clone (no hooks, no LFS, no symlinks), then scan
+npx github:LL333111/agent-xray vendor-contract.pdf               # one document
+```
 
-agent-xray                                    # scan the current repo
-agent-xray https://github.com/owner/repo      # shallow clone (no hooks, no LFS, no symlinks), then scan
-agent-xray vendor-contract.pdf                # one document
+To get an `agent-xray` command on your PATH (needed for the agent hooks below):
+
+```bash
+git clone https://github.com/LL333111/agent-xray && cd agent-xray
+npm ci && npm run build && npm install -g .
 ```
 
 Exit code is 1 when something `high` or `critical` is found, so it drops into scripts as is.
