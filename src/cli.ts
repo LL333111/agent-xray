@@ -7,6 +7,7 @@ import { renderText } from "./report/text.js";
 import { renderSarif } from "./report/sarif.js";
 import { SEVERITIES, severityRank, type Severity } from "./types.js";
 import { VERSION } from "./version.js";
+import { hookMain } from "./hook.js";
 
 const HELP = `agent-xray ${VERSION} — see what your AI coding agent sees.
 
@@ -15,6 +16,9 @@ configuration before Claude Code, Codex, Gemini CLI, Cursor or Copilot reads it.
 
 Usage
   agent-xray [scan] [path | github-url]   (default: current directory)
+  agent-xray hook claude                  Claude Code hook (SessionStart / PostToolUse)
+  agent-xray hook generic [--path p] [f]  redact text from stdin or file, print JSON
+  agent-xray hook config                  print the Claude Code settings snippet
 
 Options
   -f, --format <text|json|sarif>   output format (default: text)
@@ -115,6 +119,7 @@ function cloneRemote(url: string): { dir: string; cleanup: () => void } {
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
+  if (argv[0] === "hook") return hookMain(argv.slice(1));
   const args = parseArgs(argv);
   const remote = /^(?:https?:\/\/|git@)/.test(args.target) || (GH_URL.test(args.target) && !existsSync(args.target));
   let root = args.target;
