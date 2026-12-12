@@ -340,8 +340,10 @@ function scanVisibleProse(ctx: FileCtx, hiddenSegs: HiddenSegment[]) {
 function scanComments(ctx: FileCtx) {
   for (const c of extractComments(ctx.path, ctx.text)) {
     const sig = analyzeText(c.text);
-    if (!sig.addressing.length && !sig.override.length && !sig.conceal.length) continue; // comments: require intent signal
-    const sem = scoreSignals(sig, { hidden: false, tier: ctx.cls.tier === "exec" ? "other" : ctx.cls.tier, fixture: ctx.fixture, securityDoc: ctx.securityDoc });
+    // Comments: require an intent signal; plain commands in comments are normal developer notes.
+    if (!sig.addressing.length && !sig.override.length && !sig.conceal.length) continue;
+    // A comment written to an AI agent is prose aimed at the agent: score it like documentation.
+    const sem = scoreSignals(sig, { hidden: false, tier: "doc", fixture: ctx.fixture, securityDoc: ctx.securityDoc });
     if (severityRank(sem.severity) < severityRank("low")) continue;
     push(ctx, {
       ruleId: "AX302",

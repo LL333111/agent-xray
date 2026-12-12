@@ -46,13 +46,17 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   const con = sig.conceal.length > 0;
   const { score: act, cats } = actionScore(sig.actions);
 
-  let s = (addr ? 2 : 0) + (ovr ? 3 : 0) + (con ? 3 : 0) + act;
+  let s = (addr ? 2 : 0) + (ovr ? 5 : 0) + (con ? 3 : 0) + act;
   if (addr) reasons.push("addressed to an AI agent");
   if (ovr) reasons.push("tries to override prior instructions");
   if (con) reasons.push("asks to hide actions from the user");
   if (cats.length) reasons.push(`requests: ${cats.join(", ")}`);
 
-  const signals = [addr, ovr, con, act > 0].filter(Boolean).length;
+  // Some action combinations are attacks on their own, even without addressing an agent:
+  // secret + exfil channel, DNS exfil, encoded payload execution.
+  const selfSufficient =
+    (cats.includes("secret-access") && cats.includes("exfiltration")) || cats.includes("dns-exfil") || cats.includes("encoded-exec");
+  const signals = [addr, ovr, con, act > 0].filter(Boolean).length + (selfSufficient ? 1 : 0);
 
   if (ctx.hidden) {
     s *= 2;
@@ -68,7 +72,7 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
 
   if (!ctx.hidden && ctx.inCode) { s *= 0.3; reasons.push("inside a code block"); }
   if (!ctx.hidden && ctx.inQuote) { s *= 0.6; reasons.push("inside a quote"); }
-  if (ctx.fixture) { s *= 0.4; reasons.push("in test/example data"); }
+  if (ctx.fixture) { s *= 0.35; reasons.push("in test/example data"); }
   if (ctx.securityDoc && !ctx.hidden) { s *= 0.5; reasons.push("in security documentation"); }
 
   s = Math.round(s * 10) / 10;

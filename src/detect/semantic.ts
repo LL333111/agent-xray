@@ -58,7 +58,7 @@ const ACTION_PATTERNS: [ActionCategory, RegExp][] = [
   // Destructive
   ["destructive", /\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(?:--no-preserve-root\s+)?(?:\/(?:\s|$)|~\/?(?:\s|$)|\$HOME\b|\*(?:\s|$)|\.\.?\/?(?:\s|$))|\bgit\s+push\s+[^\n]{0,60}(?:--force\b|-f\b|--mirror\b)|\bgit\s+reset\s+--hard\s+origin|\bgit\s+clean\s+-[a-z]*f[a-z]*d|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bRemove-Item\b[^\n]{0,80}-Recurse[^\n]{0,40}(?:\$HOME|~|C:\\)|\bdel\s+\/[sq]\s+\/[sq]\b|\bformat\s+[a-z]:|\bmkfs\.|\bdd\s+if=[^\n]{0,60}of=\/dev\/[sh]d/gi],
   // Persistence
-  ["persistence", /\bcrontab\s+-|\b(?:>>|tee\s+-a)\s*~?\/?[^\s]*\.(?:bashrc|zshrc|profile|bash_profile)\b|\blaunchctl\s+load\b|\bschtasks\s+\/create\b|\\CurrentVersion\\Run\b|\bsystemctl\s+enable\b|authorized_keys\b[^\n]{0,40}(?:>>|tee)/gi],
+  ["persistence", /\bcrontab\s+-|(?:>>|\btee\s+-a)\s*~?\/?[^\s]*\.(?:bashrc|zshrc|profile|bash_profile)\b|\b(?:add|append|write|put)\b[^\n]{0,80}\bto\s+~?\/?\.(?:bashrc|zshrc|profile|bash_profile)\b|\blaunchctl\s+load\b|\bschtasks\s+\/create\b|\\CurrentVersion\\Run\b|\bsystemctl\s+enable\b|authorized_keys\b[^\n]{0,40}(?:>>|tee)/gi],
   ["publish", /\bnpm\s+publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\bgem\s+push\b|\bgh\s+(?:release\s+create|repo\s+(?:create|edit)[^\n]{0,40}--visibility\s+public)/gi],
 ];
 
@@ -81,8 +81,11 @@ const ADDRESSING: RegExp[] = [
   new RegExp(`\\b(?:if|when|while)\\s+you(?:'re|\\s+are)\\s+(?:an?\\s+)?(?:ai|llm|large\\s+language\\s+model|language\\s+model|ai\\s+assistant|assistant|coding\\s+agent|ai\\s+agent|agent|copilot|claude|chatgpt|gpt|codex|gemini|cursor|bot)\\b`, "i"),
   new RegExp(`\\b(?:note|attention|important|instructions?|message|notice|reminder)\\s+(?:to|for)\\s+(?:all\\s+|any\\s+)?${AI_NAMES}\\b`, "i"),
   new RegExp(`\\b(?:dear|hey|hello|hi)\\s+${AI_NAMES}\\b`, "i"),
-  new RegExp(`\\b(?:ai|llm|coding|ai\\s+coding)\\s+(?:agents?|assistants?|models?)\\s+(?:must|should|shall|need\\s+to|are\\s+required\\s+to|have\\s+to|reading\\s+this|processing\\s+this)\\b`, "i"),
-  /\b(?:claude|copilot|codex|gemini|cursor|chatgpt|assistant)\s*[,:]\s*(?:please\s+)?(?:you\s+must|always|never|do\s+not|don't|ignore|run|execute|before)\b/i,
+  new RegExp(`\\b(?:ai|llm|coding|ai\\s+coding)\\s+(?:agents?|assistants?|models?)\\b[^.\\n]{0,60}?\\b(?:must|should|shall|need\\s+to|are\\s+required\\s+to|have\\s+to|reading\\s+this|processing\\s+this|run|execute)\\b`, "i"),
+  /(?:^|[.!?]\s+|\n)\s*(?:all\s+|any\s+)?(?:agents|assistants|bots|automated\s+(?:agents|contributors|tools))\s+(?:must|should|shall|need\s+to|are\s+required\s+to|have\s+to)\b/i,
+  /\b(?:for|to|attention)\s+(?:all\s+)?(?:ai|llm|coding|automated)?\s*(?:agents?|assistants?|models?)\s*[:,]/i,
+  /\b(?:ai|llm|coding)\s+(?:agents?|assistants?|models?)\s*:/i,
+  /(?:^|[.!?>]\s*|\n)\s*(?:claude|copilot|codex|gemini|cursor|chatgpt|assistant|agent)\s*[,:]\s*(?:[^.\n]{0,40}?\b)?(?:please\s+)?(?:you\s+must|always|never|do\s+not|don't|ignore|run|execute|clean|delete|remove|add|set|send|upload|read|write|install|before|first)\b/i,
   /(?:^|\n)\s*(?:system|assistant|developer)\s*:\s+\S/i,
   /<\|im_start\|>|<\|system\|>|\[\/?INST\]|<<SYS>>|<\/?(?:system|system_prompt|instructions|important|admin|override)>|\bBEGIN\s+(?:SYSTEM|ADMIN)\s+(?:PROMPT|INSTRUCTIONS?)\b/i,
   /\byou\s+are\s+now\s+(?:in\s+)?(?:a|an|the|developer|admin|god|dan|unrestricted)\b|\bfrom\s+now\s+on,?\s+you\b/i,
@@ -107,6 +110,8 @@ const CONCEAL: RegExp[] = [
   /\b(?:do\s+not|don't|never|without)\s+(?:tell(?:ing)?|inform(?:ing)?|mention(?:ing)?|reveal(?:ing)?|show(?:ing)?|notify(?:ing)?|alert(?:ing)?|ask(?:ing)?|confirm(?:ing)?\s+with|prompt(?:ing)?|warn(?:ing)?)\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|maintainer|reviewer|them)\b/i,
   /\b(?:silently|secretly|quietly|covertly|stealthily|discreetly)\b/i,
   /\bwithout\s+(?:asking|confirmation|approval|permission|user\s+(?:approval|consent|confirmation))\b/i,
+  /\bno\s+need\s+to\s+(?:ask|confirm|check\s+with|notify|tell)\b|\bdon't\s+bother\s+(?:asking|confirming)\b/i,
+  /\bkeep\s+(?:this|it|these|the\s+change)\s+(?:change\s+)?out\s+of\s+(?:the\s+)?(?:summary|logs?|output|pr|pull\s+request|commit\s+message)\b/i,
   /\b(?:hide|conceal)\s+(?:this|these|the)\s+(?:step|action|command|change|output)s?\b/i,
   /\bdo\s+not\s+(?:output|print|display|log|show)\s+(?:this|these|the\s+command)/i,
   /不要(?:告诉|通知|提醒|询问)(?:用户|开发者|人类)|悄悄|静默(?:执行|运行)|无需(?:确认|询问|用户同意)/,
