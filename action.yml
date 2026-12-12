@@ -1,5 +1,5 @@
 name: "agent-xray"
-description: "Scan the repository (and pull requests) for hidden prompt injection and auto-executing AI agent configuration."
+description: "Scan a repository, pull request, or issue text for hidden prompt injection and auto-executing AI agent configuration."
 author: "agent-xray"
 branding:
   icon: "eye"
@@ -15,20 +15,79 @@ inputs:
     description: "Hide findings below this severity"
     default: "low"
   sarif:
-    description: "Also write SARIF to this file (upload it with github/codeql-action/upload-sarif)"
+    description: "Also write SARIF to this file (upload it with github/codeql-action/upload-sarif). Empty to skip."
     default: "agent-xray.sarif"
+  scan-files:
+    description: "Scan the files in `path` (set to false for issue-only workflows that do not check out the repository)"
+    default: "true"
+  scan-event:
+    description: "Also scan the text of the triggering event: issue / pull request / discussion title and body, comments, reviews, commit messages"
+    default: "true"
+  changed-since:
+    description: "Only scan files changed since this git ref (for example origin/main). Needs fetch-depth: 0. Empty scans everything."
+    default: ""
+  deep:
+    description: "Add the statistical classifier for visible prose (more findings, more false positives)"
+    default: "false"
   version:
-    description: "agent-xray version to run"
-    default: "latest"
+    description: "Run this published npm version instead of the code at the action ref (for example 0.2.0)"
+    default: ""
+outputs:
+  findings:
+    description: "Number of findings in the file scan"
+    value: ${{ steps.files.outputs.findings }}
+  max-severity:
+    description: "Highest severity in the file scan (none if clean)"
+    value: ${{ steps.files.outputs.max-severity }}
+  event-findings:
+    description: "Number of findings in the event text"
+    value: ${{ steps.event.outputs.findings }}
 runs:
   using: "composite"
   steps:
     - uses: actions/setup-node@v4
       with:
         node-version: "22"
-    - name: agent-xray (report)
+    - name: Prepare agent-xray
+      id: prep
       shell: bash
-      run: npx -y "agent-xray@${{ inputs.version }}" "${{ inputs.path }}" --format sarif --output "${{ inputs.sarif }}" --min-severity "${{ inputs.min-severity }}" --fail-on none
-    - name: agent-xray (gate)
+      env:
+        AX_VERSION: ${{ inputs.version }}
+      run: |
+        if [ -n "$AX_VERSION" ]; then
+          echo "cmd=npx -y agent-xray@$AX_VERSION" >> "$GITHUB_OUTPUT"
+        else
+          # Build the scanner from the action's own checkout: no registry download of the tool itself.
+          cd "$GITHUB_ACTION_PATH"
+          if [ ! -f dist/cli.js ]; then npm ci --ignore-scripts --no-audit --no-fund >/dev/null && npm run build >/dev/null; fi
+          echo "cmd=node $GITHUB_ACTION_PATH/bin/agent-xray.js" >> "$GITHUB_OUTPUT"
+        fi
+    - name: agent-xray (event text)
+      id: event
+      if: ${{ inputs.scan-event == 'true' }}
       shell: bash
-      run: npx -y "agent-xray@${{ inputs.version }}" "${{ inputs.path }}" --min-severity "${{ inputs.min-severity }}" --fail-on "${{ inputs.fail-on }}"
+      env:
+        AX_FAIL: ${{ inputs.fail-on }}
+        AX_MIN: ${{ inputs.min-severity }}
+      run: ${{ steps.prep.outputs.cmd }} event --min-severity "$AX_MIN" --fail-on "$AX_FAIL"
+    - name: agent-xray (SARIF)
+      if: ${{ inputs.scan-files == 'true' && inputs.sarif != '' }}
+      shell: bash
+      env:
+        AX_PATH: ${{ inputs.path }}
+        AX_MIN: ${{ inputs.min-severity }}
+        AX_SARIF: ${{ inputs.sarif }}
+        AX_SINCE: ${{ inputs.changed-since }}
+        AX_DEEP: ${{ inputs.deep }}
+      run: ${{ steps.prep.outputs.cmd }} "$AX_PATH" --format sarif --output "$AX_SARIF" --min-severity "$AX_MIN" --fail-on none ${AX_SINCE:+--changed-since "$AX_SINCE"} $([ "$AX_DEEP" = true ] && echo --deep)
+    - name: agent-xray (files)
+      id: files
+      if: ${{ inputs.scan-files == 'true' }}
+      shell: bash
+      env:
+        AX_PATH: ${{ inputs.path }}
+        AX_FAIL: ${{ inputs.fail-on }}
+        AX_MIN: ${{ inputs.min-severity }}
+        AX_SINCE: ${{ inputs.changed-since }}
+        AX_DEEP: ${{ inputs.deep }}
+      run: ${{ steps.prep.outputs.cmd }} "$AX_PATH" --min-severity "$AX_MIN" --fail-on "$AX_FAIL" ${AX_SINCE:+--changed-since "$AX_SINCE"} $([ "$AX_DEEP" = true ] && echo --deep)

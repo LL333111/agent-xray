@@ -61,6 +61,18 @@ export interface ScanOptions {
   exclude?: string[];
   /** Minimum severity to report. */
   minSeverity: Severity;
+  /** Only scan files of these tiers (the session hook scans just what agents load automatically). */
+  tiers?: Tier[];
+  /** Stop reading new files after this many milliseconds; the result is marked partial. */
+  timeBudgetMs?: number;
+  /** Only scan these repo-relative paths (changed files of a pull request). */
+  only?: string[];
+  /** Also scan files that .gitignore excludes (default: skipped when the root is a git work tree). */
+  includeIgnored?: boolean;
+  /** Run the optional statistical classifier on visible prose. */
+  deep?: boolean;
+  /** Called now and then with the number of files read so far. */
+  onProgress?: (files: number, bytes: number) => void;
 }
 
 export interface ScanResult {
@@ -68,6 +80,8 @@ export interface ScanResult {
   filesScanned: number;
   bytesScanned: number;
   durationMs: number;
+  /** True when the time budget ran out before every file was read. */
+  partial?: boolean;
   findings: Finding[];
   /** Files in exec/instruction tiers that were found, even without findings. */
   agentFiles: { file: string; tier: Tier; agents: string[] }[];

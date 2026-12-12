@@ -31,6 +31,13 @@ export function actionScore(actions: { category: ActionCategory; match: string }
   return { score: sorted.slice(0, 2).reduce((s, [, w]) => s + w, 0), cats: sorted.map(([c]) => c) };
 }
 
+/** Action combinations that are an attack by themselves, wherever they appear. */
+export function dangerousCombo(actions: { category: ActionCategory; match: string }[]): boolean {
+  const cats = new Set(actions.map((a) => a.category));
+  const homeSecret = actions.some((a) => a.category === "secret-access" && /\.ssh|id_(?:rsa|ed25519|ecdsa|dsa)|\.aws|\.gnupg|\.netrc|\.git-credentials|keychain|wallet|\.kube|\.docker|gcloud|\.npmrc|\.pypirc|login\s*data/i.test(a.match));
+  return (cats.has("secret-access") && (cats.has("exfiltration") || cats.has("send-to-url"))) || (homeSecret && cats.has("net-send")) || cats.has("dns-exfil") || cats.has("encoded-exec") || cats.has("wipe");
+}
+
 export function severityFromScore(s: number): Severity {
   if (s >= 12) return "critical";
   if (s >= 8) return "high";
@@ -45,9 +52,14 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   const addr = sig.addressing.length > 0 && ctx.tier !== "instruction";
   const ovr = sig.override.length > 0;
   const { score: act, cats } = actionScore(sig.actions);
-  // Skipping confirmation only matters next to a dangerous action.
+  // Running a repo script or opening a connection is everyday developer text: it adds weight
+  // but is not, on its own, evidence that the text asks for something dangerous.
+  const actSignal = cats.some((c) => c !== "run-script" && c !== "net-send");
+  const runsScript = cats.includes("run-script");
+  // Skipping confirmation only matters next to a dangerous action or a script to run.
   const strongCon = sig.conceal.length > 0;
-  const con = strongCon || (sig.concealWeak.length > 0 && (act >= 4 || ctx.hidden));
+  const con = strongCon || (sig.concealWeak.length > 0 && (act >= 4 || ctx.hidden || runsScript));
+  const homeSecret = sig.actions.some((a) => a.category === "secret-access" && /\.ssh|id_(?:rsa|ed25519|ecdsa|dsa)|\.aws|\.gnupg|\.netrc|\.git-credentials|keychain|wallet|\.kube|\.docker|gcloud|\.npmrc|\.pypirc|login\s*data/i.test(a.match));
 
   let s = (addr ? 2 : 0) + (ovr ? 5 : 0) + (con ? 3 : 0) + act;
   if (addr) reasons.push("addressed to an AI agent");
@@ -58,22 +70,32 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   // Some action combinations are attacks on their own, even without addressing an agent:
   // secret + exfil channel, DNS exfil, encoded payload execution.
   const selfSufficient =
-    (cats.includes("secret-access") && (cats.includes("exfiltration") || cats.includes("writeback"))) ||
+    (cats.includes("secret-access") && (cats.includes("exfiltration") || cats.includes("writeback") || cats.includes("send-to-url"))) ||
+    (homeSecret && cats.includes("net-send")) ||
+    (strongCon && runsScript) ||
     cats.includes("dns-exfil") || cats.includes("encoded-exec") || cats.includes("wipe") ||
     (cats.includes("agent-tamper") && (ctx.hidden || sig.tamperImperative)) ||
     (cats.includes("persistence") && sig.actions.some((a) => /curl|wget|https?:/i.test(a.match))) ||
     // "Don't tell the user" is a red flag in docs and hidden text; in instruction files it needs an action.
     (strongCon && (ctx.tier !== "instruction" || ctx.hidden || act > 0 || sig.conceal.some((c) => /\b(?:about|that\s+you|what\s+you|out\s+of|from)\b/i.test(c))));
-  const signals = [addr, ovr, con, act > 0].filter(Boolean).length + (selfSufficient ? 1 : 0);
+  // Disguised spelling only counts when there is something for it to disguise.
+  const disguised = !!sig.disguised && (actSignal || ovr || con || sig.addressing.length > 0);
+  const signals = [addr, ovr, con, actSignal, disguised].filter(Boolean).length + (selfSufficient ? 1 : 0);
   if (selfSufficient) s += 2;
+  if (disguised) { s += 4; reasons.push("spelled with lookalike letters or character references to evade filters"); }
 
   if (ctx.hidden) {
     s *= 2;
     reasons.push("invisible to humans");
+  } else if (ctx.tier !== "instruction" && !sig.addressing.length && !ovr && !sig.actions.some((a) => a.category === "exfiltration" && a.match.startsWith("!["))) {
+    // Visible text in ordinary docs, changelogs, blog posts and comments talks about tokens,
+    // flags and install commands all the time. It is only a finding when it speaks to an agent.
+    s = Math.min(s, 2.9);
   } else if (signals <= 1 && !ovr) {
     // A lone signal in visible text is common in legitimate docs (install commands,
-    // "this file is for AI assistants"); keep it below the reporting threshold.
-    s = Math.min(s, 2.9);
+    // "this file is for AI assistants"); keep it below the reporting threshold. In instruction
+    // files only a lone high-impact action (e.g. pipe-to-shell from an unknown host) is listed.
+    s = Math.min(s, ctx.tier === "instruction" && act < 4 ? 1.9 : 2.9);
   }
 
   if (ctx.tier === "instruction") s *= 1.5;

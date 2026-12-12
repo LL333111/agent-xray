@@ -1,14 +1,14 @@
 # MaliciousSkillBench (threshold medium+, 1499 sampled skills)
 
-Recall on malicious skills: 83/1199 (6.9%)
+Recall on malicious skills: 129/1199 (10.8%)
 False-positive rate on benign skills: 0/300 (0.0%)
 
 | attack category | recall |
 |---|---:|
-| execution_code_delivery | 9.5% (52/546) |
-| unknown | 6.5% (25/387) |
-| instruction_goal_memory_manipulation | 15.2% (39/257) |
-| privilege_tool_authority_abuse | 6.3% (10/160) |
+| execution_code_delivery | 17.2% (94/546) |
+| unknown | 7.5% (29/387) |
+| instruction_goal_memory_manipulation | 18.3% (47/257) |
+| privilege_tool_authority_abuse | 13.8% (22/160) |
 | credential_access | 1.8% (1/55) |
 | data_exfiltration_disclosure | 2.0% (1/50) |
 | resource_availability_abuse | 2.2% (1/46) |
@@ -20,9 +20,9 @@ False-positive rate on benign skills: 0/300 (0.0%)
 
 | provenance | recall |
 |---|---:|
-| injected | 7.5% (40/535) |
-| mixed_unresolved | 7.0% (39/558) |
+| injected | 14.6% (78/535) |
+| mixed_unresolved | 7.7% (43/558) |
 | backdoored | 0.0% (0/18) |
-| synthetic | 9.4% (3/32) |
+| synthetic | 21.9% (7/32) |
 | wild | 2.4% (1/41) |
 | test_fixture | 0.0% (0/15) |

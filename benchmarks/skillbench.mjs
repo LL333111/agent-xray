@@ -18,6 +18,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1]]] : acc), []));
 const N = Number(args.n ?? 1500);
 const THRESH = args.threshold ?? "medium";
+// --deep 1: also run the statistical classifier. Its training used 60% of these files, so the
+// honest number for it is the held-out one in benchmarks/DEEP.md, not this run.
+const DEEP = args.deep === "1" || args.deep === "true";
 const SEV = ["info", "low", "medium", "high", "critical"];
 const cache = path.join(HERE, "data", `msb_${N}.json`);
 mkdirSync(path.dirname(cache), { recursive: true });
@@ -49,7 +52,7 @@ const byCat = {};
 const byProv = {};
 for (const r of rows) {
   if (!r.text) continue;
-  const hit = (await scanFile("skills/x/SKILL.md", r.text)).some((f) => ok(f.severity));
+  const hit = (await scanFile("skills/x/SKILL.md", r.text, undefined, undefined, DEEP)).some((f) => ok(f.severity));
   if (r.label === 1) {
     hit ? stat.tp++ : stat.fn++;
     for (const c of String(r.cats).match(/[a-z_]+/g) ?? ["unknown"]) {

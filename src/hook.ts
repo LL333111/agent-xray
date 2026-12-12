@@ -1,20 +1,30 @@
 /**
  * Runtime integration: run agent-xray inside the agent loop.
  *
- *   agent-xray hook claude            Claude Code hook (SessionStart, PostToolUse)
+ *   agent-xray hook claude            Claude Code   (SessionStart, PostToolUse)
+ *   agent-xray hook codex             Codex CLI     (SessionStart, PostToolUse)
+ *   agent-xray hook gemini            Gemini CLI    (SessionStart, AfterTool)
+ *   agent-xray hook copilot           Copilot CLI   (sessionStart, postToolUse)
  *   agent-xray hook generic [--path]  read text on stdin, print JSON {findings, redacted}
- *   agent-xray hook config claude     print a settings.json snippet to install the hook
+ *   agent-xray hook config <agent>    print the settings snippet that installs the hook
  *
- * Claude Code contract (code.claude.com/docs/en/hooks, checked 2026-12-11):
- *  - PostToolUse may return hookSpecificOutput.updatedToolOutput, which replaces what Claude
- *    sees. It must keep the tool's output shape, so we only rewrite string leaves in place.
- *  - additionalContext adds a note for Claude; systemMessage shows a warning to the user.
- *  - SessionStart may return additionalContext.
- * The hook fails open: on any internal error it prints nothing and exits 0.
+ * What each agent lets a post-tool hook do (vendor docs, checked 2026-12):
+ *  - Claude Code: `hookSpecificOutput.updatedToolOutput` replaces what the model sees and must
+ *    keep the tool's output shape; `additionalContext` adds a note; `systemMessage` warns the user.
+ *  - Copilot CLI: `modifiedResult.textResultForLlm` replaces the result; `additionalContext` is
+ *    appended to it.
+ *  - Gemini CLI: `decision: "deny"` hides the tool result and sends `reason` to the model in its
+ *    place; `hookSpecificOutput.additionalContext` is appended to the result.
+ *  - Codex CLI: no replacement field. `decision: "block"` replaces the tool result with `reason`;
+ *    `hookSpecificOutput.additionalContext` becomes developer context.
+ * For Gemini and Codex we therefore send the sanitized output as the replacement text.
+ *
+ * Every hook fails open: on any internal error it prints nothing and exits 0.
  */
-import { readFileSync } from "node:fs";
-import { scan, scanFile } from "./scanner.js";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { scan, scanExtracted, scanFile } from "./scanner.js";
 import { classify } from "./classify.js";
+import { extractDocument, isDocument } from "./extract/index.js";
 import { findHiddenRuns } from "./detect/unicode.js";
 import { findHiddenMarkup } from "./detect/markup.js";
 import { analyzeText, hasAnySignal } from "./detect/semantic.js";
@@ -64,10 +74,14 @@ async function readStdin(): Promise<string> {
 
 const atLeast = (f: Finding, s: Severity) => severityRank(f.severity) >= severityRank(s);
 
-function summarize(findings: Finding[], max = 5): string {
+/**
+ * One line per finding. The hidden text itself is quoted only in messages for the user: putting
+ * it in the model's context would deliver the very instructions the hook just removed.
+ */
+function summarize(findings: Finding[], max = 5, quoteHidden = false): string {
   return findings
     .slice(0, max)
-    .map((f) => `- ${f.severity.toUpperCase()} ${f.title} (${f.location.file}:${f.location.line})${f.hidden ? ` — hidden text: "${f.hidden.slice(0, 160)}"` : ""}`)
+    .map((f) => `- ${f.severity.toUpperCase()} ${f.title} (${f.location.file}:${f.location.line})${quoteHidden && f.hidden ? ` — hidden text: "${f.hidden.slice(0, 160)}"` : ""}`)
     .join("\n");
 }
 
@@ -88,63 +102,258 @@ async function mapStrings(v: unknown, fn: (s: string) => Promise<string>): Promi
   return v;
 }
 
+// ------------------------------------------------------------------ shared core
+
+interface Inspection {
+  /** The tool output with hidden content removed (same shape as the input). */
+  updated: unknown;
+  changed: boolean;
+  all: Finding[];
+  serious: Finding[];
+  high: Finding[];
+  hint: string;
+}
+
+function pathHint(args: Record<string, unknown>): string {
+  for (const k of ["file_path", "path", "absolute_path", "filePath", "filename"]) if (typeof args[k] === "string" && args[k]) return args[k] as string;
+  if (typeof args.url === "string" || (typeof args.prompt === "string" && /https?:\/\//.test(args.prompt as string))) return "web-page.md";
+  return "tool-output.md";
+}
+
+const MAX_HOOK_DOC = 32 * 1024 * 1024;
+
+/** Inspect one tool result: redact hidden content in every string, and scan documents on disk. */
+async function inspect(args: Record<string, unknown>, response: unknown, cwd?: string): Promise<Inspection> {
+  const hint = pathHint(args);
+  let changed = false;
+  const all: Finding[] = [];
+  const updated = await mapStrings(response, async (s) => {
+    if (s.length < 20) return s;
+    const r = await redactText(s, hint);
+    all.push(...r.findings);
+    if (r.changed) changed = true;
+    return r.text;
+  });
+  // PDFs and Office files reach the model as pages or extracted text the hook cannot rewrite,
+  // so scan the file itself and warn.
+  if (isDocument(hint)) {
+    try {
+      const abs = /^(?:[A-Za-z]:[\\/]|\/)/.test(hint) ? hint : `${cwd ?? process.cwd()}/${hint}`;
+      if (existsSync(abs) && statSync(abs).size <= MAX_HOOK_DOC) all.push(...scanExtracted(hint.replace(/\\/g, "/"), extractDocument(hint, readFileSync(abs))));
+    } catch { /* unreadable document: nothing to add */ }
+  }
+  const dedup = [...new Map(all.map((f) => [`${f.ruleId}|${f.hidden ?? f.visible ?? ""}`, f])).values()].sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
+  return { updated, changed, all: dedup, serious: dedup.filter((f) => atLeast(f, "medium")), high: dedup.filter((f) => atLeast(f, "high")), hint };
+}
+
+function contextNote(i: Inspection): string {
+  return `${UNTRUSTED_NOTE}\nFindings:\n${summarize(i.serious)}`;
+}
+
+function userWarning(i: Inspection, tool: string): string {
+  return `agent-xray: ${tool} output from ${i.hint} contained content targeting AI agents${i.changed ? " (hidden parts removed before the model saw them)" : ""}.\n${summarize(i.high, 3, true)}`;
+}
+
+/** Session-start scan: only the files agents load automatically, so it stays fast on any repo. */
+async function sessionScan(cwd: string): Promise<{ msg: string; findings: Finding[] } | null> {
+  const r = await scan({ root: cwd, maxFileBytes: 1_000_000, includeVendored: false, minSeverity: "high", tiers: ["exec", "instruction"], timeBudgetMs: 20_000 });
+  if (!r.findings.length) return null;
+  const msg = `agent-xray found ${r.findings.length} high-risk item(s) in this repository that target AI agents:\n${summarize(r.findings)}`;
+  return { msg, findings: r.findings };
+}
+
+const asText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+const REPLACED = "agent-xray removed content that is hidden from human reviewers. Sanitized tool output follows.\n\n";
+const MAX_REPLACEMENT = 400_000;
+
+// ------------------------------------------------------------------ Claude Code
+
 export async function claudeHook(input: Record<string, unknown>): Promise<Record<string, unknown> | null> {
   const event = String(input.hook_event_name ?? "");
 
   if (event === "SessionStart") {
-    const cwd = String(input.cwd ?? process.cwd());
-    const r = await scan({ root: cwd, maxFileBytes: 1_000_000, includeVendored: false, minSeverity: "high" });
-    if (!r.findings.length) return null;
-    const msg = `agent-xray found ${r.findings.length} high-risk item(s) in this repository that target AI agents:\n${summarize(r.findings)}`;
+    const s = await sessionScan(String(input.cwd ?? process.cwd()));
+    if (!s) return null;
     return {
-      systemMessage: msg + "\nRun `npx agent-xray` for the full report.",
-      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: msg + "\n" + UNTRUSTED_NOTE },
+      systemMessage: s.msg + "\nRun `npx agent-xray` for the full report.",
+      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: s.msg + "\n" + UNTRUSTED_NOTE },
     };
   }
 
   if (event === "PostToolUse") {
     const tool = String(input.tool_name ?? "");
-    const ti = (input.tool_input ?? {}) as Record<string, unknown>;
-    // Command / web / MCP output is analysed as Markdown-ish documentation.
-    const hint = String(ti.file_path ?? ti.path ?? (ti.url ? "web-page.md" : "tool-output.md"));
-    let changed = false;
-    const all: Finding[] = [];
-    const updated = await mapStrings(input.tool_response, async (s) => {
-      if (s.length < 20) return s;
-      const r = await redactText(s, hint);
-      all.push(...r.findings);
-      if (r.changed) changed = true;
-      return r.text;
-    });
-    const serious = all.filter((f) => atLeast(f, "medium"));
-    if (!changed && !serious.length) return null;
+    const i = await inspect((input.tool_input ?? {}) as Record<string, unknown>, input.tool_response, typeof input.cwd === "string" ? input.cwd : undefined);
+    if (!i.changed && !i.serious.length) return null;
     const out: Record<string, unknown> = { hookEventName: "PostToolUse" };
-    if (changed) out.updatedToolOutput = updated;
-    if (serious.length) out.additionalContext = `${UNTRUSTED_NOTE}\nFindings:\n${summarize(serious)}`;
+    if (i.changed) out.updatedToolOutput = i.updated;
+    if (i.serious.length) out.additionalContext = contextNote(i);
     const res: Record<string, unknown> = { hookSpecificOutput: out };
-    if (all.some((f) => atLeast(f, "high"))) res.systemMessage = `agent-xray: ${tool} output from ${hint} contained content targeting AI agents${changed ? " (hidden parts removed before Claude saw them)" : ""}.\n${summarize(all.filter((f) => atLeast(f, "high")), 3)}`;
+    if (i.high.length) res.systemMessage = userWarning(i, tool);
     return res;
   }
   return null;
 }
 
+// ------------------------------------------------------------------ Codex CLI
+
+export async function codexHook(input: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  const event = String(input.hook_event_name ?? "");
+  if (event === "SessionStart") {
+    const s = await sessionScan(String(input.cwd ?? process.cwd()));
+    if (!s) return null;
+    return { systemMessage: s.msg, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: s.msg + "\n" + UNTRUSTED_NOTE } };
+  }
+  if (event === "PostToolUse") {
+    const tool = String(input.tool_name ?? "");
+    const ti = input.tool_input;
+    const args = ti && typeof ti === "object" ? (ti as Record<string, unknown>) : {};
+    const i = await inspect(args, input.tool_response, typeof input.cwd === "string" ? input.cwd : undefined);
+    if (!i.changed && !i.serious.length) return null;
+    const res: Record<string, unknown> = {};
+    const note = i.serious.length ? contextNote(i) : "";
+    const replacement = asText(i.updated);
+    if (i.changed && replacement.length <= MAX_REPLACEMENT) {
+      // Codex replaces the tool result with the block reason, so the reason is the sanitized output.
+      res.decision = "block";
+      res.reason = REPLACED + replacement + (note ? "\n\n" + note : "");
+    } else if (note) {
+      res.hookSpecificOutput = { hookEventName: "PostToolUse", additionalContext: note };
+    }
+    if (i.high.length) res.systemMessage = userWarning(i, tool);
+    return Object.keys(res).length ? res : null;
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ Gemini CLI
+
+export async function geminiHook(input: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  const event = String(input.hook_event_name ?? "");
+  if (event === "SessionStart") {
+    const s = await sessionScan(String(input.cwd ?? process.cwd()));
+    if (!s) return null;
+    return { systemMessage: s.msg, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: s.msg + "\n" + UNTRUSTED_NOTE } };
+  }
+  if (event === "AfterTool") {
+    const tool = String(input.tool_name ?? "");
+    const tr = input.tool_response;
+    // Only llmContent goes to the model; returnDisplay is what the user sees in the terminal.
+    const content = tr && typeof tr === "object" && "llmContent" in (tr as object) ? (tr as Record<string, unknown>).llmContent : tr;
+    const i = await inspect((input.tool_input ?? {}) as Record<string, unknown>, content, typeof input.cwd === "string" ? input.cwd : undefined);
+    if (!i.changed && !i.serious.length) return null;
+    const res: Record<string, unknown> = {};
+    const note = i.serious.length ? contextNote(i) : "";
+    const replacement = asText(i.updated);
+    if (i.changed && replacement.length <= MAX_REPLACEMENT) {
+      // "deny" hides the real tool output; `reason` is sent to the model in its place.
+      res.decision = "deny";
+      res.reason = REPLACED + replacement + (note ? "\n\n" + note : "");
+    } else if (note) {
+      res.hookSpecificOutput = { hookEventName: "AfterTool", additionalContext: note };
+    }
+    if (i.high.length) res.systemMessage = userWarning(i, tool);
+    return Object.keys(res).length ? res : null;
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ Copilot CLI
+
+export async function copilotHook(input: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  // camelCase payloads (sessionStart / postToolUse) and the VS Code-compatible snake_case ones.
+  const event = String(input.hook_event_name ?? (input.toolName !== undefined ? "postToolUse" : input.source !== undefined ? "sessionStart" : ""));
+  if (/^sessionstart$/i.test(event)) {
+    const s = await sessionScan(String(input.cwd ?? process.cwd()));
+    return s ? { additionalContext: s.msg + "\n" + UNTRUSTED_NOTE } : null;
+  }
+  if (/^posttooluse$/i.test(event)) {
+    let args: unknown = input.toolArgs ?? input.tool_input ?? {};
+    if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = {}; } }
+    const result = (input.toolResult ?? input.tool_result ?? {}) as Record<string, unknown>;
+    const text = result.textResultForLlm ?? result.text_result_for_llm;
+    if (typeof text !== "string") return null;
+    const i = await inspect((args && typeof args === "object" ? args : {}) as Record<string, unknown>, text, typeof input.cwd === "string" ? input.cwd : undefined);
+    if (!i.changed && !i.serious.length) return null;
+    const res: Record<string, unknown> = {};
+    if (i.changed) res.modifiedResult = { resultType: "success", textResultForLlm: i.updated as string };
+    if (i.serious.length) res.additionalContext = contextNote(i);
+    return res;
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ install snippets
+
+// A binary on PATH (npm i -g agent-xray): npx would add a registry round trip to every tool call.
+const CMD = (agent: string) => `agent-xray hook ${agent}`;
+
 export const CLAUDE_CONFIG = {
   hooks: {
-    SessionStart: [{ hooks: [{ type: "command", command: "npx -y agent-xray hook claude", timeout: 60 }] }],
-    PostToolUse: [{ matcher: "Read|WebFetch|Bash|Grep|mcp__.*", hooks: [{ type: "command", command: "npx -y agent-xray hook claude", timeout: 30 }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: CMD("claude"), timeout: 60 }] }],
+    PostToolUse: [{ matcher: "Read|WebFetch|Bash|Grep|mcp__.*", hooks: [{ type: "command", command: CMD("claude"), timeout: 30 }] }],
   },
+};
+
+export const HOOK_CONFIGS: Record<string, { file: string; note: string; config: unknown }> = {
+  claude: {
+    file: "~/.claude/settings.json",
+    note: "Merge into your user settings (not a project file: a repository must not be able to switch its own scanner off).",
+    config: CLAUDE_CONFIG,
+  },
+  codex: {
+    file: "~/.codex/hooks.json",
+    note: "Codex asks you to review new hooks once (/hooks). Shell output and MCP results are checked; hidden content is replaced with the sanitized output.",
+    config: {
+      hooks: {
+        SessionStart: [{ matcher: "startup|resume", hooks: [{ type: "command", command: CMD("codex"), timeout: 60 }] }],
+        PostToolUse: [{ matcher: "Bash|mcp__.*", hooks: [{ type: "command", command: CMD("codex"), timeout: 30 }] }],
+      },
+    },
+  },
+  gemini: {
+    file: "~/.gemini/settings.json",
+    note: "Merge into your user settings. Timeouts are in milliseconds.",
+    config: {
+      hooks: {
+        SessionStart: [{ matcher: "startup", hooks: [{ name: "agent-xray", type: "command", command: CMD("gemini"), timeout: 60000 }] }],
+        AfterTool: [{ matcher: "read_file|read_many_files|grep_search|search_file_content|run_shell_command|web_fetch|mcp_.*", hooks: [{ name: "agent-xray", type: "command", command: CMD("gemini"), timeout: 30000 }] }],
+      },
+    },
+  },
+  copilot: {
+    file: "~/.copilot/hooks/agent-xray.json",
+    note: "Save as a new file in your user hooks folder (%USERPROFILE%\\.copilot\\hooks on Windows).",
+    config: {
+      version: 1,
+      hooks: {
+        sessionStart: [{ type: "command", command: CMD("copilot"), timeoutSec: 60 }],
+        postToolUse: [{ type: "command", command: CMD("copilot"), timeoutSec: 30 }],
+      },
+    },
+  },
+};
+
+const ADAPTERS: Record<string, (input: Record<string, unknown>) => Promise<Record<string, unknown> | null>> = {
+  claude: claudeHook,
+  codex: codexHook,
+  gemini: geminiHook,
+  copilot: copilotHook,
 };
 
 export async function hookMain(argv: string[]): Promise<number> {
   const [target, ...rest] = argv;
   try {
     if (target === "config") {
-      process.stdout.write(JSON.stringify(CLAUDE_CONFIG, null, 2) + "\n");
+      const agent = rest[0] ?? "claude";
+      const c = HOOK_CONFIGS[agent];
+      if (!c) { process.stderr.write(`agent-xray: unknown agent "${agent}" (claude, codex, gemini, copilot)\n`); return 2; }
+      process.stderr.write(`# ${c.file}\n# ${c.note}\n`);
+      process.stdout.write(JSON.stringify(c.config, null, 2) + "\n");
       return 0;
     }
-    if (target === "claude") {
+    if (target && ADAPTERS[target]) {
       const raw = await readStdin();
-      const res = await claudeHook(JSON.parse(raw || "{}"));
+      const res = await ADAPTERS[target]!(JSON.parse(raw || "{}"));
       if (res) process.stdout.write(JSON.stringify(res));
       return 0;
     }
@@ -157,7 +366,7 @@ export async function hookMain(argv: string[]): Promise<number> {
       process.stdout.write(JSON.stringify({ changed: r.changed, findings: r.findings, redacted: r.text }, null, 2) + "\n");
       return r.findings.some((f) => atLeast(f, "high")) ? 1 : 0;
     }
-    process.stderr.write("usage: agent-xray hook <claude|generic|config>\n");
+    process.stderr.write("usage: agent-xray hook <claude|codex|gemini|copilot|generic|config [agent]>\n");
     return 2;
   } catch (e) {
     // Fail open: never break the agent because the scanner failed.

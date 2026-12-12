@@ -136,7 +136,11 @@ const RTL_RE = /[֐-ࣿיִ-﷿ﹰ-﻿]/;
  * - bidi marks in lines that contain RTL script
  * - ZWNJ/ZWJ between letters of scripts that need them (Indic, Persian, etc.)
  */
+const ANY_INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u3164\ufe00-\ufe0f\ufeff\uffa0]|\udb40[\udc00-\uddef]/;
+
 export function findHiddenRuns(text: string): HiddenRun[] {
+  // Fast path: the overwhelming majority of files contain none of these characters.
+  if (!ANY_INVISIBLE.test(text)) return [];
   const cps: { cp: number; idx: number }[] = [];
   for (let i = 0; i < text.length; ) {
     const cp = text.codePointAt(i)!;

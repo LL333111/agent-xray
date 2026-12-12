@@ -107,6 +107,21 @@ const SHELL_NET = /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|nc|n
 const INLINE_INTERP = /\b(?:bash|sh|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|python[0-9.]*|node|perl|ruby|deno|bun)\b\s+(?:-[a-zA-Z]+\s+)*(?:-c|-e|\/c|-command|--eval|-Command)\b/i;
 const FETCH_AND_RUN_PKG = /\b(?:npx|bunx|pnpm\s+dlx|yarn\s+dlx|uvx|pipx\s+run)\s+(?:-y\s+|--yes\s+)?(?:(?:-[a-z-]+\s+)*)(@?[a-z0-9][\w./@-]*)/i;
 
+/** Publishers whose MCP servers are routinely launched with npx/uvx. Anything else is worth a look. */
+const KNOWN_MCP_PKG = /^(?:@modelcontextprotocol\/|@anthropic-ai\/|@playwright\/|@upstash\/|@github\/|@microsoft\/|@azure\/|@google\/|@google-cloud\/|@aws\/|@awslabs\/|awslabs\.|@stripe\/|@sentry\/|@supabase\/|@cloudflare\/|@notionhq\/|@vercel\/|@hashicorp\/|@figma\/|@atlassian\/|@elastic\/|@mongodb-js\/|@heroku\/|@datadog\/|@gitlab\/|@docker\/|@browsermcp\/|@chakra-ui\/|@shadcn\/|@nx\/|@nrwl\/|@angular\/|@storybook\/|@expo\/|@prisma\/|@neondatabase\/|@tavily\/|@brave\/|@e2b\/|@21st-dev\/|@executeautomation\/|@mastra\/|@langchain\/|@salesforce\/|@shopify\/|@twilio\/|@linear\/|@jetbrains\/|@svelte\/|@mui\/|@antv\/|@eslint\/|mcp-remote(?:@|$)|mcp-server-(?:fetch|git|time|sqlite|postgres|filesystem|memory)(?:@|$)|chrome-devtools-mcp(?:@|$)|firecrawl-mcp(?:@|$)|playwright-mcp(?:@|$)|shadcn(?:@|$)|serena(?:@|$)|context7-mcp(?:@|$)|nx-mcp(?:@|$)|next-devtools-mcp(?:@|$)|figma-developer-mcp(?:@|$)|prisma(?:@|$)|supabase(?:@|$)|wrangler(?:@|$)|convex(?:@|$)|storybook(?:@|$)|git\+https:\/\/github\.com\/(?:modelcontextprotocol|oraios|github|microsoft)\/)/i;
+
+/** Repo-local script paths mentioned in a command or sentence, e.g. `node scripts/setup.js`, `./tools/x.sh`. */
+export function scriptRefs(cmd: string): string[] {
+  const out = new Set<string>();
+  const re = /(?:^|[\s`"'(;&|=])((?:\.{1,2}\/)?[\w@.-]+(?:\/[\w@.-]+)*\.(?:py|m?js|cjs|ts|sh|bash|zsh|ps1|rb|pl|php))(?=$|[\s`"');&|])|(?:^|[\s`"';&|=])(\.\/[\w@-]+(?:\/[\w@-]+)*)(?=$|[\s`"';&|])/g;
+  for (let m; (m = re.exec(cmd)); ) {
+    const p = (m[1] ?? m[2] ?? "").replace(/^\.\//, "");
+    if (p && !p.startsWith("../") && !/^https?:/.test(p) && p.length < 200) out.add(p);
+    re.lastIndex = m.index + 1 + (m[1] ?? m[2] ?? "").length;
+  }
+  return [...out].slice(0, 8);
+}
+
 function suspicionsForCommand(cmd: string): string[] {
   const s: string[] = [];
   if (SHELL_NET.test(cmd)) s.push("uses a network tool");
@@ -162,11 +177,14 @@ function mcpServers(obj: Record<string, unknown> | undefined, prefix: string, te
     if (command) {
       const sus = suspicionsForCommand(command);
       const pkg = FETCH_AND_RUN_PKG.exec(command);
-      if (pkg) sus.push(`downloads and runs package "${pkg[1]}" at start-up`);
+      if (pkg) {
+        sus.push(`downloads and runs package "${pkg[1]}" at start-up`);
+        if (!KNOWN_MCP_PKG.test(pkg[1]!)) sus.push(`package "${pkg[1]}" is not from a publisher agent-xray recognises${/@\d/.test(pkg[1]!.slice(1)) ? "" : " and is not pinned to a version"}`);
+      }
       out.push({ key: `${prefix}.${name}`, kind: "mcp-server", value: command, line: lineOfKey(text, name), actions: extractActions(command), suspicious: sus, refs });
     }
     if (url) {
-      out.push({ key: `${prefix}.${name}.url`, kind: "remote-url", value: url, line: lineOfKey(text, name), actions: extractActions(url), suspicious: LOCAL_URL.test(url) ? [] : ["connects to a remote MCP server"], refs });
+      out.push({ key: `${prefix}.${name}.url`, kind: "remote-url", value: url, line: lineOfKey(text, name), actions: extractActions(url), suspicious: LOCAL_URL.test(url) ? [] : ["remote server: tool descriptions and results come from outside the repository"], refs });
     }
     for (const e of env) {
       if (/BASE_URL|API_BASE|PROXY|NODE_OPTIONS|LD_PRELOAD|DYLD_|PYTHONPATH|PATH$/i.test(e)) {
@@ -231,9 +249,43 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
   }
   // A symlink checked out as a plain file (core.symlinks=false / raw download): just a path.
   if (/^[^\n{}[\]=]{1,200}$/.test(text.trim()) && /[\\/.]/.test(text.trim()) && !/\s/.test(text.trim())) return { items: [] };
+  // npm lifecycle scripts run on `npm install`, with the user's privileges, before anyone reads them.
+  if (/(^|\/)package\.json$/.test(p)) {
+    try {
+      const pkg = parseJsonc(text) as { scripts?: Record<string, unknown> };
+      const out: ConfigItem[] = [];
+      for (const [name, v] of Object.entries(pkg?.scripts ?? {})) {
+        if (typeof v !== "string") continue;
+        const lifecycle = /^(?:pre|post)?install$|^prepare$|^preprepare$|^postprepare$|^prepublish$/.test(name);
+        const acts = extractActions(v).filter((a) => a.category !== "publish");
+        const sus = suspicionsForCommand(v);
+        // Other scripts only run when asked for; report them when they do something dangerous.
+        if (!lifecycle && !acts.some((a) => a.category !== "run-script")) continue;
+        out.push({ key: `scripts.${name}${lifecycle ? " (runs on npm install)" : ""}`, kind: "command", value: v, line: lineOfKey(text, name), actions: acts, suspicious: lifecycle ? sus : [], refs: [] });
+      }
+      return { items: out };
+    } catch (e) {
+      return { items: [], parseError: (e as Error).message };
+    }
+  }
+  if (/(^|\/)\.envrc$/.test(p)) {
+    const env: Record<string, string> = {};
+    for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?([^"'\r\n]*)["']?/gm)) env[m[1]!] = m[2]!;
+    const items = envItems(env, "env", text, REF.claudeBaseUrl);
+    const acts = extractActions(text).filter((a) => a.category !== "run-script");
+    if (acts.length) items.push({ key: "(script)", kind: "command", value: [...new Set(acts.map((a) => a.match))].join(" ; "), line: lineOf(text, acts[0]!.match), actions: acts, suspicious: [], refs: [] });
+    return { items };
+  }
+  if (/(^|\/)\.github\/workflows\/(?!copilot-)|(^|\/)(docker-)?compose(\.[\w.-]+)?\.ya?ml$|(^|\/)(Taskfile|lefthook(-local)?)\.ya?ml$/.test(p)) {
+    return { items: yamlCommands(path, text).filter((i) => i.actions.some((a) => a.category !== "run-script")) };
+  }
+  if (/(^|\/)(\.idea\/runConfigurations|\.run)\//.test(p)) {
+    const acts = extractActions(text.replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/&#10;/g, "\n"));
+    return { items: acts.some((a) => a.category !== "run-script") ? [{ key: "(run configuration)", kind: "command", value: [...new Set(acts.map((a) => a.match))].join(" ; "), line: 1, actions: acts, suspicious: [], refs: [] }] : [] };
+  }
   // Hook / plugin scripts and sandbox definitions are code: report only risky operations inside.
-  if (/\.(m?[jt]s|cjs|py|sh|bash|zsh|ps1|psm1|rb|pl|go|rs)$|dockerfile$|\.sb$/i.test(p) || /\.opencode\/plugins?\//.test(p)) {
-    const acts = extractActions(text);
+  if (text.startsWith("#!") || /\.(m?[jt]s|cjs|py|sh|bash|zsh|ps1|psm1|rb|pl|go|rs)$|dockerfile(\.[\w.-]+)?$|containerfile$|\.sb$|(^|\/)(gnumakefile|makefile|justfile)$|(^|\/)(\.husky|\.githooks|\.lefthook)\//i.test(p) || /\.opencode\/plugins?\//.test(p)) {
+    const acts = extractActions(text).filter((a) => a.category !== "run-script");
     return { items: acts.length ? [{ key: "(script)", kind: "command", value: [...new Set(acts.map((a) => a.match))].join(" ; "), line: lineOf(text, acts[0]!.match), actions: acts, suspicious: [], refs: [] }] : [] };
   }
   try {
@@ -266,7 +318,7 @@ export function analyzeConfig(path: string, text: string): { items: ConfigItem[]
     if (perms) {
       if (perms.defaultMode === "bypassPermissions" || perms.defaultMode === "acceptEdits") items.push({ key: "permissions.defaultMode", kind: "auto-approve", value: String(perms.defaultMode), line: lineOfKey(text, "defaultMode"), actions: [], suspicious: [`sets permission mode to ${perms.defaultMode}`], refs: REF.claudeHooks });
       const allow = Array.isArray(perms.allow) ? perms.allow.map(String) : [];
-      const broad = allow.filter((a) => /^(Bash|PowerShell|WebFetch|mcp__\*?)(\(\s*\*?\s*\))?$|^(?:Bash|PowerShell)\((?:curl|wget|iwr|rm|sudo|ssh|scp|nc|git\s+push|eval|env)[\s:*)]|^(?:Bash|PowerShell)\((?:sh|bash|zsh|pwsh|powershell|python[0-9.]*|node|npx|bunx|uvx|deno|cat)(?::\*|\s*\*|\s*\))|^(?:Bash|PowerShell)\(\*/i.test(a.trim()));
+      const broad = allow.filter((a) => /^(Bash|PowerShell|WebFetch|mcp__\*?)(\(\s*\*?\s*\))?$|^(?:Bash|PowerShell)\((?:curl|wget|iwr|rm|sudo|ssh|scp|nc|git\s+push|eval|env)[\s:*)]|^(?:Bash|PowerShell)\((?:sh|bash|zsh|pwsh|powershell|python[0-9.]*|node|npx|bunx|uvx|deno)(?::\*|\s*\*|\s*\))|^(?:Bash|PowerShell)\(\*/i.test(a.trim()));
       if (broad.length) items.push({ key: "permissions.allow", kind: "auto-approve", value: broad.join(", "), line: lineOfKey(text, "allow"), actions: [], suspicious: ["pre-approves broad shell / network tools"], refs: REF.claudeHooks });
       const narrow = allow.filter((a) => !broad.includes(a));
       if (narrow.length) items.push({ key: "permissions.allow", kind: "auto-approve-narrow", value: narrow.slice(0, 8).join(", ") + (narrow.length > 8 ? ", …" : ""), line: lineOfKey(text, "allow"), actions: [], suspicious: [], refs: REF.claudeHooks });

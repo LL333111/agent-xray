@@ -1,4 +1,5 @@
-export { scan, scanFile } from "./scanner.js";
+export { scan, scanFile, scanExtracted } from "./scanner.js";
+export { extractDocument, isDocument } from "./extract/index.js";
 export { classify } from "./classify.js";
 export { findHiddenRuns, revealHidden, decodeTags } from "./detect/unicode.js";
 export { findHiddenMarkup } from "./detect/markup.js";
@@ -8,3 +9,6 @@ export { renderText } from "./report/text.js";
 export { renderSarif } from "./report/sarif.js";
 export * from "./types.js";
 export { VERSION } from "./version.js";
+export { scanEvent, eventPieces } from "./event.js";
+export { redactText, claudeHook, codexHook, geminiHook, copilotHook } from "./hook.js";
+export { deepScore, deepThreshold } from "./deep/classifier.js";

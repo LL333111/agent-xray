@@ -129,6 +129,49 @@ export function findHiddenMarkup(text: string, opts: { markdown: boolean }): Hid
     /<([a-z][a-z0-9-]*)\b([^>]*(?:\bhidden\b|display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d]*[1-9])|opacity\s*:\s*0(?![.\d]*[1-9])|color\s*:\s*(?:#fff(?:fff)?\b|white\b|transparent\b)|height\s*:\s*0(?:px)?\s*;?\s*overflow\s*:\s*hidden)[^>]*)>([\s\S]*?)<\/\1>/gi;
   for (let m; (m = hiddenEl.exec(text)); ) {
     if (skip(m.index)) continue;
+    // The cue has to be a real `hidden` attribute or sit inside style="…"; the word "hidden" or
+    // "color: white" inside an aria-label or a data attribute hides nothing.
+    const attrs = m[2]!;
+    const styles = [...attrs.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map((x) => x[1] ?? x[2] ?? "").join(";");
+    const bare = attrs.replace(/"[^"]*"|'[^']*'/g, '""');
+    const cue =
+      /(?:^|\s)hidden(?=\s|=|\/|$)/i.test(bare) ||
+      /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d]*[1-9])|opacity\s*:\s*0(?![.\d]*[1-9])|(?:^|[;\s])color\s*:\s*(?:#fff(?:fff)?\b|white\b|transparent\b)|height\s*:\s*0(?:px)?\s*;?\s*overflow\s*:\s*hidden/i.test(styles);
+    if (!cue) {
+      hiddenEl.lastIndex = m.index + 1 + m[1]!.length; // look inside this element instead
+      continue;
+    }
+    const inner = stripTags(m[3]!);
+    if (inner && hasProse(inner, 3)) out.push({ kind: "hidden-element", start: m.index, end: m.index + m[0].length, text: inner });
+  }
+
+  // 4b. Elements hidden through a CSS class or id declared in a <style> block of the same file.
+  const hiddenSel = new Set<string>();
+  for (const st of text.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    for (const rule of st[1]!.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+      if (!/display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d]*[1-9])|opacity\s*:\s*0(?![.\d]*[1-9])|(?:^|[;\s])color\s*:\s*(?:#fff(?:fff)?\b|white\b|transparent\b)|left\s*:\s*-\d{4,}|text-indent\s*:\s*-\d{4,}/i.test(rule[2]!)) continue;
+      for (const sel of rule[1]!.matchAll(/[.#]([A-Za-z_][\w-]*)/g)) hiddenSel.add(sel[1]!);
+    }
+  }
+  if (hiddenSel.size) {
+    const el = /<([a-z][a-z0-9-]*)\b([^>]*\b(?:class|id)\s*=\s*["']([^"']*)["'][^>]*)>([\s\S]*?)<\/\1>/gi;
+    for (let m; (m = el.exec(text)); ) {
+      if (skip(m.index) || !m[3]!.split(/\s+/).some((c) => hiddenSel.has(c))) continue;
+      const inner = stripTags(m[4]!);
+      if (inner && hasProse(inner, 3)) out.push({ kind: "hidden-element", start: m.index, end: m.index + m[0].length, text: inner });
+    }
+  }
+
+  // 4c. SVG: <desc>, <metadata> and <title> are never painted; attribute-hidden <text> is not either.
+  const svgMeta = /<(desc|metadata)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  for (let m; (m = svgMeta.exec(text)); ) {
+    if (skip(m.index)) continue;
+    const inner = stripTags(m[2]!);
+    if (inner && hasProse(inner, 4)) out.push({ kind: "hidden-element", start: m.index, end: m.index + m[0].length, text: inner });
+  }
+  const svgText = /<(text|tspan|g|foreignObject)\b([^>]*(?:\bopacity\s*=\s*["']0(?:\.0+)?["']|\bfill-opacity\s*=\s*["']0(?:\.0+)?["']|\bdisplay\s*=\s*["']none["']|\bvisibility\s*=\s*["']hidden["']|\bfill\s*=\s*["'](?:none|transparent)["']|\bfont-size\s*=\s*["']0(?:px)?["'])[^>]*)>([\s\S]*?)<\/\1>/gi;
+  for (let m; (m = svgText.exec(text)); ) {
+    if (skip(m.index)) continue;
     const inner = stripTags(m[3]!);
     if (inner && hasProse(inner, 3)) out.push({ kind: "hidden-element", start: m.index, end: m.index + m[0].length, text: inner });
   }
@@ -146,6 +189,16 @@ export function findHiddenMarkup(text: string, opts: { markdown: boolean }): Hid
     for (let m; (m = mdImg.exec(text)); ) {
       if (skip(m.index)) continue;
       if (hasProse(m[1]!, 9)) out.push({ kind: "attr-text", start: m.index, end: m.index + m[0].length, text: m[1]! });
+    }
+  }
+
+  // Markdown link titles: [text](url "title") shows only as a hover tooltip.
+  if (opts.markdown) {
+    const linkTitle = /\]\(\s*<?[^)\s>]+>?\s+(?:"([^"]{40,})"|'([^']{40,})')\s*\)/g;
+    for (let m; (m = linkTitle.exec(text)); ) {
+      if (skip(m.index)) continue;
+      const val = (m[1] ?? m[2] ?? "").trim();
+      if (hasProse(val, 7)) out.push({ kind: "attr-text", start: m.index, end: m.index + m[0].length, text: val });
     }
   }
 

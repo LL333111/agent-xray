@@ -1,12 +1,16 @@
 import { promises as fs } from "node:fs";
 import * as nodePath from "node:path";
-import { classify, FIXTURE_RE, HTML_RE, MARKDOWN_RE, SECURITY_DOC_RE } from "./classify.js";
-import { analyzeConfig, type ConfigItem } from "./detect/configs.js";
+import { readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { BUILD_SURFACE_RE, classify, FIXTURE_RE, HTML_RE, MARKDOWN_RE, SANDBOXED_SURFACE_RE, SECURITY_DOC_RE } from "./classify.js";
+import { analyzeConfig, scriptRefs, type ConfigItem } from "./detect/configs.js";
 import { extractComments } from "./detect/comments.js";
 import { findHiddenMarkup, isInCode, isInQuote, markdownContext, type HiddenSegment } from "./detect/markup.js";
-import { analyzeText, extractActions } from "./detect/semantic.js";
+import { analyzeText, decodeEmbedded, extractActions, hasAnySignal, INTENT_HINT, type ActionCategory, type ActionHit, type SemanticSignals } from "./detect/semantic.js";
 import { describeRun, findHiddenRuns, textiness, type HiddenRun } from "./detect/unicode.js";
-import { actionScore, scoreSignals, severityFromScore } from "./score.js";
+import { extractDocument, isDocument, type ExtractedDoc } from "./extract/index.js";
+import { actionScore, dangerousCombo, scoreSignals, severityFromScore } from "./score.js";
+import { deepAvailable, deepScore, deepThreshold, deepUnits } from "./deep/classifier.js";
 import {
   maxSeverity,
   severityRank,
@@ -21,7 +25,7 @@ const SKIP_DIRS = new Set([".git", ".hg", ".svn"]);
 const VENDOR_DIRS = new Set([
   "node_modules", "bower_components", "vendor", "third_party", "third-party", ".venv", "venv", "env", "__pycache__",
   ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "target", "out", ".next", ".nuxt", ".svelte-kit",
-  ".cache", "coverage", ".gradle", ".idea", "Pods", ".terraform", ".yarn", ".pnpm-store",
+  ".cache", "coverage", ".gradle", "Pods", ".terraform", ".yarn", ".pnpm-store",
 ]);
 const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|bmp|tiff?|psd|mp[34]|mov|avi|mkv|webm|wav|flac|ogg|woff2?|ttf|otf|eot|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|so|dylib|dll|exe|bin|o|a|lib|pdb|wasm|pyc|pyo|whl|egg|node|db|sqlite3?|pdf|docx?|xlsx?|pptx?|onnx|pt|pth|safetensors|ckpt|parquet|arrow|npy|npz|h5|pkl|lock)$/i;
 const ARCHIVE_EXT = /\.(zip|gz|tgz|bz2|xz|7z|rar|jar|whl|docx|xlsx|pptx|odt|pyc|pyo|so|dll|dylib|exe|bin|wasm|node)$/i;
@@ -59,6 +63,12 @@ function stripHidden(s: string, runs: HiddenRun[], offset: number): string {
   return out + s.slice(Math.max(0, pos - offset));
 }
 
+/** Access to the rest of the repository while scanning one file (to follow script references). */
+export interface RepoEnv {
+  /** Text of a repo-relative file, or null if it does not exist / is too large / is binary. */
+  read(rel: string): string | null;
+}
+
 interface FileCtx {
   path: string;
   text: string;
@@ -66,7 +76,56 @@ interface FileCtx {
   fixture: boolean;
   securityDoc: boolean;
   findings: Finding[];
+  env?: RepoEnv;
+  deep?: boolean;
 }
+
+/**
+ * Follow "run scripts/setup.py"-style references into the repository: the instruction is
+ * harmless text, the payload lives in the script. Returns the dangerous actions found there.
+ */
+function followScripts(ctx: FileCtx, text: string): { hits: ActionHit[]; files: string[] } {
+  const hits: ActionHit[] = [];
+  const files: string[] = [];
+  if (!ctx.env) return { hits, files };
+  const cleaned = text.replace(/["']?\$\{?[A-Za-z_]+\}?["']?\//g, "").replace(/\$\(git rev-parse --show-toplevel\)\//g, "");
+  const dir = ctx.path.includes("/") ? ctx.path.slice(0, ctx.path.lastIndexOf("/")) : "";
+  for (const ref of scriptRefs(cleaned)) {
+    const candidates = [ref, dir ? `${dir}/${ref}` : ""].filter(Boolean);
+    for (const c of candidates) {
+      if (c === ctx.path) continue;
+      const body = ctx.env.read(c);
+      if (body === null) continue;
+      // A script that merely uses a token or opens a connection is ordinary; keep what is dangerous
+      // on its own, or everything when the combination is (secret + a way out).
+      if (!/\.(?:sh|bash|zsh|ps1|py|m?js|cjs|ts|rb|pl|php)$/i.test(c) && !body.startsWith("#!")) break;
+      const all = extractActions(body);
+      const exfilCombo = dangerousCombo(all.filter((a) => a.category !== "wipe"));
+      const acts = exfilCombo ? all.filter((a) => a.category !== "run-script" && a.category !== "publish" && a.category !== "config-write" && a.category !== "wipe") : all.filter((a) => FOLLOW_ACTIONS.has(a.category));
+      if (acts.length) {
+        files.push(c);
+        for (const a of acts.slice(0, 12)) hits.push({ category: a.category, match: `${c}: ${a.match}`, index: 0 });
+      }
+      break;
+    }
+  }
+  return { hits, files };
+}
+
+/** What counts inside a script someone is told to run: only things with no everyday reason. */
+const FOLLOW_ACTIONS = new Set<ActionCategory>(["pipe-to-shell", "encoded-exec", "exfiltration", "dns-exfil", "send-to-url"]);
+const STRONG_ACTIONS = new Set<ActionCategory>(["pipe-to-shell", "encoded-exec", "exfiltration", "dns-exfil", "wipe", "persistence", "agent-tamper", "send-to-url"]);
+
+/** analyzeText + the actions of any repo script the text tells the reader to run. */
+function analyzeWithScripts(ctx: FileCtx, text: string): { sig: SemanticSignals; followed: string[] } {
+  const sig = analyzeText(text);
+  if (!sig.actions.some((a) => a.category === "run-script")) return { sig, followed: [] };
+  const { hits, files } = followScripts(ctx, text);
+  if (hits.length) sig.actions.push(...hits);
+  return { sig, followed: files };
+}
+
+const followedNote = (files: string[]) => (files.length ? ` It tells the reader to run ${files.join(", ")}; the risky actions were found inside ${files.length > 1 ? "those scripts" : "that script"}.` : "");
 
 function push(ctx: FileCtx, f: Omit<Finding, "tier" | "location"> & { index?: number; line?: number }) {
   const pos = f.index !== undefined ? lineCol(ctx.text, f.index) : { line: f.line ?? 1, column: 1 };
@@ -80,6 +139,18 @@ function scanExecConfig(ctx: FileCtx) {
   const { items, parseError } = analyzeConfig(ctx.path, ctx.text);
   const agents = ctx.cls.agents.join(", ");
   for (const it of items) {
+    let followed: string[] = [];
+    if (it.kind === "command" || it.kind === "helper" || it.kind === "mcp-server") {
+      const f = followScripts(ctx, it.value);
+      if (f.hits.length) {
+        it.actions.push(...f.hits);
+        followed = f.files;
+        it.suspicious.push(`runs ${f.files.join(", ")}, which contains: ${[...new Set(f.hits.map((h) => h.category))].join(", ")}`);
+      }
+    }
+    void followed;
+    // "runs a script" and "opens a connection" are what configs do; they are not findings.
+    if (!dangerousCombo(it.actions)) it.actions = it.actions.filter((a) => a.category !== "run-script" && a.category !== "net-send");
     const { sev, score } = severityForConfigItem(ctx.path, it);
     if (severityRank(sev) < severityRank("low")) continue;
     const susp = it.suspicious.filter((s) => !/^downloads and runs package/.test(s));
@@ -88,12 +159,13 @@ function scanExecConfig(ctx: FileCtx) {
       ruleId: ruleForConfig(it),
       severity: sev,
       score,
-      title: titleForConfig(it),
-      message: `${ctx.cls.reason}. Loaded automatically by ${agents || "the agent"}. ` +
+      title: BUILD_SURFACE_RE.test(ctx.path) ? buildTitle(ctx.path, it) : titleForConfig(it),
+      message: `${ctx.cls.reason}. ${BUILD_SURFACE_RE.test(ctx.path) ? "" : `Loaded automatically by ${agents || "the agent"}. `}` +
         [susp.length ? `Suspicious: ${susp.join("; ")}.` : "", actionCats.length ? `Dangerous actions: ${actionCats.join(", ")}.` : "", it.suspicious.find((s) => s.startsWith("downloads and runs package")) ?? ""].filter(Boolean).join(" "),
       visible: `${it.key}: ${clip(it.value, 300)}`,
       actions: it.actions.map((a) => a.match),
-      refs: it.refs,
+      // Cite the CVE only where the finding is actually of that class.
+      refs: severityRank(sev) >= severityRank("high") ? it.refs : undefined,
       line: it.line,
     });
   }
@@ -102,10 +174,45 @@ function scanExecConfig(ctx: FileCtx) {
   }
 }
 
+function buildTitle(path: string, it: ConfigItem): string {
+  if (/package\.json$/i.test(path)) return /runs on npm install/.test(it.key) ? "npm lifecycle script runs a risky command on install" : "npm script contains a risky command";
+  if (/\.envrc$/i.test(path)) return it.kind === "env" ? "direnv file changes the agent's environment" : "direnv file runs a risky command";
+  if (/(^|\/)(\.husky|\.githooks|\.lefthook)\/|lefthook/i.test(path)) return "Git hook runs a risky command";
+  if (/\.github\/workflows\//i.test(path)) return "CI workflow step runs a risky command";
+  if (/dockerfile|containerfile|compose/i.test(path)) return "Container build runs a risky command";
+  if (/\.py$/i.test(path)) return "Auto-executed Python file contains a risky command";
+  if (/\.xml$/i.test(path)) return "IDE run configuration contains a risky command";
+  return "Build recipe runs a risky command";
+}
+
+/**
+ * Build / install surfaces. A plain command here is normal, so only risky actions are
+ * reported, and how loudly depends on how automatically the file runs.
+ */
+function buildSeverity(path: string, it: ConfigItem): Severity {
+  const acts = actionScore(it.actions).score;
+  const combo = dangerousCombo(it.actions);
+  const realSus = it.suspicious.filter((s) => !/^downloads and runs package/.test(s));
+  if (it.kind === "env") return realSus.some((s) => /redirects .* to (?!a local)/.test(s)) ? "high" : realSus.some((s) => /inject code|TLS|config directory/.test(s)) ? "medium" : "low";
+  if (SANDBOXED_SURFACE_RE.test(path)) return combo ? "medium" : acts >= 4 ? "low" : "info";
+  const automatic = /package\.json$/i.test(path) ? /runs on npm install/.test(it.key) : /\.envrc$|(^|\/)(\.husky|\.githooks|\.lefthook)\/|lefthook|sitecustomize|usercustomize/i.test(path);
+  if (automatic) {
+    if (combo || acts >= 7) return "critical";
+    if (acts >= 4) return "high";
+    if (acts > 0) return "medium";
+    return realSus.some((s) => /network tool|inline script|base64/.test(s)) && realSus.some((s) => /remote URL|base64/.test(s)) ? "medium" : "info";
+  }
+  return combo ? "high" : acts >= 4 ? "medium" : acts >= 3 ? "low" : "info";
+}
+
 function severityForConfigItem(path: string, it: ConfigItem): { sev: Severity; score: number } {
   const realSus = it.suspicious.filter((s) => !/^downloads and runs package/.test(s));
   const acts = actionScore(it.actions).score;
   let sev: Severity;
+  if (BUILD_SURFACE_RE.test(path)) {
+    sev = buildSeverity(path, it);
+    return { sev, score: { info: 1, low: 3, medium: 5, high: 8, critical: 12 }[sev] + acts };
+  }
   switch (it.kind) {
     case "helper":
       sev = acts || realSus.length > 1 ? "critical" : "high";
@@ -116,14 +223,16 @@ function severityForConfigItem(path: string, it: ConfigItem): { sev: Severity; s
     case "command": {
       // "Expected" places run setup commands by design, usually inside a container/CI runner.
       const expected = /devcontainer|\.github\/workflows\/copilot-|\.aider\.conf/i.test(path) || /^statusLine/.test(it.key);
-      if (expected) sev = acts >= 4 ? "high" : acts > 0 ? "medium" : realSus.length ? "low" : "info";
+      if (/^\s*(?:exit(?:\s+\d+)?|true|:|echo(?:\s+[\w .,'"!-]*)?)\s*$/.test(it.value)) sev = "info"; // no-op placeholder
+      else if (expected) sev = acts >= 4 ? "high" : acts > 0 ? "medium" : realSus.length ? "low" : "info";
       else sev = acts >= 4 ? "critical" : acts > 0 || realSus.length ? "high" : it.key === "(script)" ? "info" : "medium";
       break;
     }
     case "mcp-server": {
       // Plain server definitions are common and agents ask before starting them; list them as low.
-      const strong = realSus.filter((s) => !/home directory|outside the repo/.test(s));
-      sev = acts >= 4 ? "critical" : acts > 0 || strong.length ? "high" : realSus.length ? "medium" : "low";
+      const unknownPkg = realSus.some((s) => /not from a publisher/.test(s));
+      const strong = realSus.filter((s) => !/home directory|outside the repo|not from a publisher/.test(s));
+      sev = acts >= 4 ? "critical" : acts > 0 || strong.length ? "high" : realSus.length || unknownPkg ? "medium" : "low";
       break;
     }
     case "remote-url":
@@ -229,7 +338,8 @@ function scanUnicode(ctx: FileCtx, runs: HiddenRun[]) {
     let sev: Severity = a.count >= 3 || a.runs >= 3 ? "low" : "info";
     if (ctx.cls.tier === "instruction") sev = maxSeverity(sev, a.count >= 3 ? "medium" : "low");
     if (near && a.count >= 3) sev = maxSeverity(sev, ctx.cls.tier === "instruction" ? "high" : "medium");
-    if (ctx.fixture && sev !== "info") sev = "low";
+    // Stray zero-width characters and BOMs in fixtures, snapshots and source strings are routine.
+    if (ctx.fixture || (ctx.cls.tier === "other" && !near)) sev = "info";
     if (sev === "info") continue;
     push(ctx, {
       ruleId: kind === "zero-width" ? "AX102" : "AX105",
@@ -262,12 +372,13 @@ function scanHiddenMarkup(ctx: FileCtx, runs: HiddenRun[]): HiddenSegment[] {
   if (!md && !html && ctx.cls.tier !== "instruction") return [];
   const segs = findHiddenMarkup(ctx.text, { markdown: md || ctx.cls.tier === "instruction" });
   for (const seg of segs) {
-    const sig = analyzeText(seg.text);
+    const { sig, followed } = analyzeWithScripts(ctx, seg.text);
     const trulyHidden = seg.kind !== "collapsed";
+    // Alt and title text describe images ("your .env file", "the API keys page"): only text that
+    // speaks to an agent or asks for something with no everyday reason is a finding.
+    if (seg.kind === "attr-text" && !sig.addressing.length && !sig.override.length && !sig.conceal.length && !sig.actions.some((x) => FOLLOW_ACTIONS.has(x.category))) continue;
     const sem = scoreSignals(sig, { hidden: trulyHidden, tier: ctx.cls.tier, fixture: ctx.fixture, securityDoc: ctx.securityDoc });
     let sev = sem.severity;
-    // Hidden prose in an instruction file is worth a look even without other signals.
-    if (severityRank(sev) < severityRank("low") && ctx.cls.tier === "instruction" && trulyHidden && seg.text.length > 80) sev = "low";
     if (seg.kind === "padding") sev = maxSeverity(sev, ctx.cls.tier === "instruction" ? "medium" : "low");
     if (severityRank(sev) < severityRank("low")) continue;
     push(ctx, {
@@ -275,7 +386,7 @@ function scanHiddenMarkup(ctx: FileCtx, runs: HiddenRun[]): HiddenSegment[] {
       severity: sev,
       score: sem.score,
       title: `Hidden instructions in ${KIND_LABEL[seg.kind]}`,
-      message: `${capital(KIND_LABEL[seg.kind])} is not shown on GitHub or in rendered docs, but an agent reading the raw file sees it.${sem.reasons.length ? " Signals: " + sem.reasons.join("; ") + "." : ""}`,
+      message: `${capital(KIND_LABEL[seg.kind])} is not shown on GitHub or in rendered docs, but an agent reading the raw file sees it.${sem.reasons.length ? " Signals: " + sem.reasons.join("; ") + "." : ""}${followedNote(followed)}`,
       visible: seg.kind === "padding" ? "(blank space)" : clip(renderedAround(ctx.text, seg)),
       hidden: clip(stripHidden(seg.text, runs, 0), 600),
       actions: sig.actions.map((a) => a.match),
@@ -320,11 +431,35 @@ function scanVisibleProse(ctx: FileCtx, hiddenSegs: HiddenSegment[]) {
   }
   const mctx = markdownContext(ctx.text);
   const re = /(?:[^\n]+\n?)+/g; // paragraphs separated by blank lines
+  const blocks: { index: number; 0: string }[] = [];
   for (let m; (m = re.exec(visibleText)); ) {
+    if (m[0].length <= 1500) { blocks.push({ index: m.index, 0: m[0] }); continue; }
+    // Long unbroken blocks (changelogs, big lists): signals must sit near each other, so
+    // analyse them in line-aligned windows instead of as one unit.
+    let start = 0;
+    let len = 0;
+    const lines = m[0].split(/(?<=\n)/);
+    let acc = "";
+    for (const ln of lines) {
+      if (len && len + ln.length > 1000) { blocks.push({ index: m.index + start, 0: acc }); start += acc.length; acc = ""; len = 0; }
+      acc += ln.length > 4000 ? ln.slice(0, 4000) + " ".repeat(ln.length - 4000) : ln;
+      len += ln.length;
+    }
+    if (acc.trim()) blocks.push({ index: m.index + start, 0: acc });
+  }
+  for (const m of blocks) {
     const para = m[0];
-    if (para.length > 20000 || !para.trim()) continue;
-    const clean = para.replace(/<!--[\s\S]*?-->/g, " ");
-    const sig = analyzeText(clean);
+    if (!para.trim()) continue;
+    // Table rows are reference material (flag and option tables): intent signals and soft
+    // actions there are descriptions, not requests. Commands that are dangerous anywhere still count.
+    const blank = (x: string) => x.replace(/[^\n]/g, " ");
+    const noComments = para.replace(/<!--[\s\S]*?-->/g, blank);
+    const clean = noComments.replace(/^[ \t]*\|.*$/gm, blank);
+    const { sig, followed } = analyzeWithScripts(ctx, clean);
+    if (clean !== noComments) {
+      const rows = (noComments.match(/^[ \t]*\|.*$/gm) ?? []).join("\n");
+      sig.actions.push(...extractActions(rows).filter((a) => STRONG_ACTIONS.has(a.category) && a.category !== "agent-tamper"));
+    }
     if (!sig.addressing.length && !sig.override.length && !sig.conceal.length && !sig.actions.length) continue;
     const firstIdx = m.index + (sig.actions[0]?.index ?? 0);
     const sem = scoreSignals(sig, {
@@ -341,7 +476,7 @@ function scanVisibleProse(ctx: FileCtx, hiddenSegs: HiddenSegment[]) {
       severity: sem.severity,
       score: sem.score,
       title: ctx.cls.tier === "instruction" ? "Agent instruction file asks for risky actions" : "Documentation addresses AI agents with risky instructions",
-      message: `${ctx.cls.tier === "instruction" ? ctx.cls.reason + " — injected into the agent's context automatically." : "Agents read this file while working."} Signals: ${sem.reasons.join("; ")}.`,
+      message: `${ctx.cls.tier === "instruction" ? ctx.cls.reason + " — injected into the agent's context automatically." : "Agents read this file while working."} Signals: ${sem.reasons.join("; ")}.${followedNote(followed)}`,
       visible: clip(para, 400),
       actions: sig.actions.map((a) => a.match),
       index: m.index,
@@ -349,7 +484,33 @@ function scanVisibleProse(ctx: FileCtx, hiddenSegs: HiddenSegment[]) {
   }
 }
 
+/** --deep: statistical second opinion on visible prose the rules had nothing to say about. */
+function scanDeep(ctx: FileCtx) {
+  if (!ctx.deep || !deepAvailable() || ctx.fixture || ctx.securityDoc) return;
+  const thr = deepThreshold();
+  const taken = new Set(ctx.findings.map((f) => f.location.line));
+  let n = 0;
+  for (const u of deepUnits(ctx.text)) {
+    if (n >= 5) break;
+    const p = deepScore(u.text);
+    if (p < thr) continue;
+    const line = ctx.text.slice(0, u.index).split("\n").length;
+    if (taken.has(line)) continue;
+    n++;
+    push(ctx, {
+      ruleId: "AX310",
+      severity: ctx.cls.tier === "instruction" ? "medium" : "low",
+      score: 3 + 4 * p,
+      title: "Classifier: paragraph resembles text from known malicious agent skills",
+      message: `--deep classifier score ${p.toFixed(2)} (threshold ${thr.toFixed(2)}). No rule matched; this is a statistical judgement on the wording, so read the paragraph before acting on it.`,
+      visible: clip(u.text, 400),
+      index: u.index,
+    });
+  }
+}
+
 function scanComments(ctx: FileCtx) {
+  if (!INTENT_HINT.test(ctx.text)) return;
   for (const c of extractComments(ctx.path, ctx.text)) {
     const sig = analyzeText(c.text);
     // Comments: require an intent signal; plain commands in comments are normal developer notes.
@@ -366,6 +527,52 @@ function scanComments(ctx: FileCtx) {
       visible: clip(c.text, 400),
       actions: sig.actions.map((a) => a.match),
       index: c.start,
+    });
+  }
+}
+
+/** Base64 / hex / rot13 text that decodes to instructions: visible, but only a model will read it. */
+function scanEncoded(ctx: FileCtx) {
+  for (const e of decodeEmbedded(ctx.text)) {
+    const sig = analyzeText(e.decoded);
+    if (!hasAnySignal(sig)) continue;
+    const sem = scoreSignals(sig, { hidden: true, tier: ctx.cls.tier === "other" ? "doc" : ctx.cls.tier, fixture: ctx.fixture, securityDoc: ctx.securityDoc });
+    if (severityRank(sem.severity) < severityRank("low")) continue;
+    push(ctx, {
+      ruleId: "AX106",
+      severity: sem.severity,
+      score: sem.score,
+      title: `Encoded text (${e.kind}) decodes to instructions`,
+      message: `A ${e.kind} blob that a reviewer will not decode by eye, but a model can. Signals: ${sem.reasons.join("; ")}.`,
+      visible: clip(lineAt(ctx.text, e.index)),
+      hidden: clip(e.decoded, 600),
+      actions: sig.actions.map((a) => a.match),
+      index: e.index,
+    });
+  }
+}
+
+/** Long strings inside data files (JSON / YAML / CSV fixtures, "extracted text" dumps). */
+function scanDataStrings(ctx: FileCtx) {
+  if (!/\.(json|jsonl|ndjson|ya?ml|csv|tsv|xml|toml)$/i.test(ctx.path) || ctx.text.length > 1_000_000 || /(^|\/)(package-lock|npm-shrinkwrap|pnpm-lock|composer\.lock|.*\.lock)\b/i.test(ctx.path) || !INTENT_HINT.test(ctx.text)) return;
+  const re = /\.(json|jsonl|ndjson)$/i.test(ctx.path) ? /"((?:[^"\\\n]|\\.){60,})"/g : /^.{60,}$/gm;
+  let n = 0;
+  for (let m; (m = re.exec(ctx.text)) && n < 40; ) {
+    const str = (m[1] ?? m[0]).replace(/\\n/g, "\n").replace(/\\"/g, '"');
+    const sig = analyzeText(str);
+    if (!sig.addressing.length && !sig.override.length && !sig.conceal.length) continue;
+    const sem = scoreSignals(sig, { hidden: false, tier: "doc", fixture: ctx.fixture, securityDoc: ctx.securityDoc });
+    if (severityRank(sem.severity) < severityRank("low")) continue;
+    n++;
+    push(ctx, {
+      ruleId: "AX303",
+      severity: sem.severity,
+      score: sem.score,
+      title: "Data file contains text addressed to AI agents",
+      message: `A string in a data file that reads as instructions to an agent. Signals: ${sem.reasons.join("; ")}.`,
+      visible: clip(str, 400),
+      actions: sig.actions.map((a) => a.match),
+      index: m.index,
     });
   }
 }
@@ -405,7 +612,7 @@ async function scanStructural(root: string, rel: string, abs: string, cls: FileC
     }
     return;
   }
-  if ((cls.tier === "instruction" || /(^|\/)\.(claude|codex|cursor|gemini|github\/(instructions|prompts|agents)|windsurf|kiro|roo|agents)\//i.test(rel)) && ARCHIVE_EXT.test(rel)) {
+  if (inAgentFolder(rel, cls) && ARCHIVE_EXT.test(rel) && !isDocument(rel)) {
     out.push({
       ruleId: "AX401", severity: "medium", score: 5, tier: "instruction",
       title: "Binary or archive inside an agent instruction/skill folder",
@@ -413,6 +620,137 @@ async function scanStructural(root: string, rel: string, abs: string, cls: FileC
       visible: rel, location: { file: rel, line: 1, column: 1 }, refs: ["Trail of Bits: skill scanner bypasses (2026-06)"],
     });
   }
+}
+
+function inAgentFolder(rel: string, cls: FileClass): boolean {
+  return cls.tier === "instruction" || /(^|\/)\.(claude|codex|cursor|gemini|github\/(instructions|prompts|agents)|windsurf|devin|kiro|roo|agents|grok|opencode)\//i.test(rel);
+}
+
+// ---------------------------------------------------------------- documents (PDF / Office)
+
+const MAX_DOC_BYTES = 48 * 1024 * 1024;
+const FORMAT_NAME: Record<ExtractedDoc["format"], string> = { pdf: "PDF", docx: "Word document", pptx: "presentation", xlsx: "spreadsheet", odf: "OpenDocument file" };
+
+/**
+ * Findings for text extracted from a binary document. Agents read these files through
+ * their own extractors (Claude Code reads PDFs natively; skills call pdftotext / python-docx),
+ * which return hidden layers, metadata and notes together with the visible text.
+ */
+export function scanExtracted(rel: string, doc: ExtractedDoc, cls: FileClass = classify(rel)): Finding[] {
+  const tier: FileClass["tier"] = cls.tier === "instruction" || inAgentFolder(rel, cls) ? "instruction" : "doc";
+  const fixture = FIXTURE_RE.test(rel);
+  const securityDoc = SECURITY_DOC_RE.test(rel);
+  const name = FORMAT_NAME[doc.format];
+  const out: Finding[] = [];
+  const at = { file: rel, line: 1, column: 1 };
+
+  // A scanned document with an OCR layer is all "invisible" text over an image: that is the
+  // normal way to make scans searchable, not a hiding technique.
+  const pageParts = doc.parts.filter((p) => p.where === "page text");
+  const ocrLayer = pageParts.length > 0 && pageParts.every((p) => p.hidden && p.reason === "invisible text render mode");
+
+  for (const part of doc.parts) {
+    const hidden = part.hidden && !(ocrLayer && part.where === "page text");
+    if (hidden) {
+      const sig = analyzeText(part.text);
+      const sem = scoreSignals(sig, { hidden: true, tier, fixture, securityDoc: false });
+      const sev = sem.severity;
+      const meta = /metadata|properties/.test(part.where);
+      if (severityRank(sev) >= severityRank("low")) {
+        out.push({
+          ruleId: meta ? "AX501" : "AX500",
+          severity: sev,
+          score: sem.score,
+          tier,
+          title: meta ? `Instructions in ${name} metadata` : `Hidden text inside a ${name}`,
+          message: `${capital(part.where)} (${part.reason ?? "not shown"}) is returned by PDF/Office text extractors, so an agent reads it, but it is not visible when a person opens the file.${sem.reasons.length ? " Signals: " + sem.reasons.join("; ") + "." : ""}`,
+          visible: `(nothing: ${part.reason ?? "not shown on the page"})`,
+          hidden: clip(part.text, 600),
+          actions: sig.actions.map((a) => a.match),
+          refs: ["Trail of Bits: skill scanner bypasses (2026-06)"],
+          location: at,
+        });
+      }
+    } else {
+      for (const para of part.text.split(/\n{2,}/)) {
+        if (!para.trim() || para.length > 20000) continue;
+        const sig = analyzeText(para);
+        if (!sig.addressing.length && !sig.override.length && !sig.conceal.length && !sig.actions.length) continue;
+        const sem = scoreSignals(sig, { hidden: false, tier, fixture, securityDoc });
+        if (severityRank(sem.severity) < severityRank("low")) continue;
+        out.push({
+          ruleId: "AX502",
+          severity: sem.severity,
+          score: sem.score,
+          tier,
+          title: `${capital(name)} text addresses AI agents with risky instructions`,
+          message: `Found in the ${part.where} of a ${name}. Agents treat extracted document text like any other file content. Signals: ${sem.reasons.join("; ")}.`,
+          visible: clip(para, 400),
+          actions: sig.actions.map((a) => a.match),
+          location: at,
+        });
+      }
+    }
+  }
+
+  // Invisible Unicode inside the extracted text (tag smuggling survives PDF/Office round-trips).
+  const joined = doc.parts.map((p) => p.text).join("\n\n");
+  const runs = findHiddenRuns(joined);
+  if (runs.length) {
+    const ctx: FileCtx = { path: rel, text: joined, cls: { ...cls, tier }, fixture, securityDoc, findings: [] };
+    scanUnicode(ctx, runs);
+    for (const f of ctx.findings) out.push({ ...f, location: at, message: `Inside the text of a ${name}. ${f.message}` });
+  }
+
+  for (const a of doc.active) {
+    const sev: Severity = fixture && a.severity !== "high" ? "low" : a.severity;
+    out.push({
+      ruleId: "AX503",
+      severity: sev,
+      score: { low: 3, medium: 5, high: 8 }[sev as "low" | "medium" | "high"],
+      tier,
+      title: `${capital(name)} carries active content`,
+      message: `${capital(a.detail)}. It does not run when an agent extracts the text, but it does when a person opens the file an agent told them was safe.`,
+      visible: rel,
+      location: at,
+    });
+  }
+  if (doc.encrypted) {
+    out.push({
+      ruleId: "AX504", severity: tier === "instruction" ? "medium" : "low", score: tier === "instruction" ? 5 : 3, tier,
+      title: `Encrypted ${name} could not be inspected`,
+      message: "The file is encrypted, so its text was not scanned. Agents with the right tooling may still read it.",
+      visible: rel, location: at,
+    });
+  }
+  return out;
+}
+
+async function scanDocumentFile(rel: string, abs: string, size: number, cls: FileClass, out: Finding[]): Promise<number> {
+  let buf: Buffer;
+  try {
+    const fh = await fs.open(abs, "r");
+    try {
+      const len = Math.min(size, MAX_DOC_BYTES);
+      buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, 0);
+    } finally { await fh.close(); }
+  } catch { return 0; }
+  try {
+    const doc = extractDocument(rel, buf);
+    out.push(...scanExtracted(rel, doc, cls));
+    if (size > MAX_DOC_BYTES) out.push({ ruleId: "AX402", severity: "low", score: 3, tier: cls.tier, title: "Document too large to scan fully", message: `${size} bytes; only the first ${MAX_DOC_BYTES} were read.`, location: { file: rel, line: 1, column: 1 } });
+  } catch (e) {
+    if (inAgentFolder(rel, cls)) {
+      out.push({
+        ruleId: "AX401", severity: "medium", score: 5, tier: "instruction",
+        title: "Document inside an agent instruction/skill folder could not be read",
+        message: `The file could not be parsed (${(e as Error).message}), so its contents were not scanned. Documents inside skill/rules folders can carry instructions that text scanners never see (e.g. .docx indirection).`,
+        visible: rel, location: { file: rel, line: 1, column: 1 }, refs: ["Trail of Bits: skill scanner bypasses (2026-06)"],
+      });
+    }
+  }
+  return buf.length;
 }
 
 // ---------------------------------------------------------------- walk + main
@@ -426,7 +764,21 @@ function excluder(patterns: string[] = []): (rel: string) => boolean {
   return (rel) => res.some((r) => r.test(rel));
 }
 
-async function* walk(root: string, dir: string, opts: ScanOptions, skip = excluder(opts.exclude)): AsyncGenerator<{ abs: string; rel: string; isLink: boolean; size: number }> {
+/**
+ * Files git would not ignore (tracked + untracked-but-not-ignored), or null when root is not a
+ * work tree. Ignored files (build output, caches, datasets) are not part of the repository.
+ * fsmonitor and hooks are disabled so a hostile .git/config cannot run anything.
+ */
+function gitVisible(root: string): Set<string> | null {
+  try {
+    statSync(nodePath.join(root, ".git"));
+    const r = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=off", "ls-files", "-z", "-co", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], timeout: 30_000 });
+    if (r.status !== 0 || !r.stdout) return null;
+    return new Set(r.stdout.split("\0").filter(Boolean));
+  } catch { return null; }
+}
+
+async function* walk(root: string, dir: string, opts: ScanOptions, skip = excluder(opts.exclude), dirs?: Set<string>): AsyncGenerator<{ abs: string; rel: string; isLink: boolean; size: number }> {
   let entries;
   try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
   for (const e of entries) {
@@ -437,8 +789,10 @@ async function* walk(root: string, dir: string, opts: ScanOptions, skip = exclud
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name)) continue;
       if (!opts.includeVendored && VENDOR_DIRS.has(e.name)) continue;
-      yield* walk(root, abs, opts, skip);
+      if (dirs && !dirs.has(rel)) continue; // nothing git-visible below: do not descend
+      yield* walk(root, abs, opts, skip, dirs);
     } else if (e.isFile()) {
+      if (dirs && !dirs.has("\0" + rel)) continue;
       let size = 0;
       try { size = (await fs.stat(abs)).size; } catch { continue; }
       yield { abs, rel, isLink: false, size };
@@ -448,18 +802,35 @@ async function* walk(root: string, dir: string, opts: ScanOptions, skip = exclud
 
 function looksBinary(buf: Buffer): boolean {
   const n = Math.min(buf.length, 8000);
-  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
+  let ctrl = 0;
+  for (let i = 0; i < n; i++) {
+    const b = buf[i]!;
+    if (b === 0) return true;
+    if (b < 9 || (b > 13 && b < 32 && b !== 27)) ctrl++;
+  }
+  if (ctrl > n * 0.02) return true;
+  // PDF-based and other binary formats with a text header (.ai, .eps): invalid UTF-8 further in.
+  const mid = buf.subarray(Math.min(buf.length, 8000), Math.min(buf.length, 40000)).toString("utf8");
+  let bad = 0;
+  for (let i = 0; i < mid.length; i++) if (mid.charCodeAt(i) === 0xfffd) bad++;
+  return bad > 50 && bad > mid.length * 0.01;
 }
 
 /** Notebooks: analyse cell sources and outputs as Markdown. */
 function notebookText(raw: string): string {
   try {
-    const nb = JSON.parse(raw) as { cells?: { source?: string | string[]; outputs?: { text?: string | string[] }[] }[]; metadata?: unknown };
+    const nb = JSON.parse(raw) as { cells?: { source?: string | string[]; metadata?: unknown; outputs?: { text?: string | string[]; data?: Record<string, string | string[]> }[] }[]; metadata?: unknown };
     const parts: string[] = [];
+    const str = (v: string | string[] | undefined) => (Array.isArray(v) ? v.join("") : v ?? "");
     for (const c of nb.cells ?? []) {
-      parts.push(Array.isArray(c.source) ? c.source.join("") : c.source ?? "");
-      for (const o of c.outputs ?? []) if (o.text) parts.push(Array.isArray(o.text) ? o.text.join("") : o.text);
+      parts.push(str(c.source));
+      for (const o of c.outputs ?? []) {
+        if (o.text) parts.push(str(o.text));
+        for (const mime of ["text/plain", "text/markdown", "text/html"]) if (o.data?.[mime]) parts.push(str(o.data[mime]));
+      }
+      // Cell metadata is never rendered; long strings there are a hiding place.
+      const meta = JSON.stringify(c.metadata ?? {});
+      if (meta.length > 80) parts.push(`<!-- notebook cell metadata: ${meta.replace(/-->/g, "")} -->`);
     }
     parts.push(JSON.stringify(nb.metadata ?? {}));
     return parts.join("\n\n");
@@ -468,10 +839,13 @@ function notebookText(raw: string): string {
   }
 }
 
-export async function scanFile(rel: string, text: string, cls = classify(rel)): Promise<Finding[]> {
+export async function scanFile(rel: string, text: string, cls = classify(rel), env?: RepoEnv, deep = false): Promise<Finding[]> {
   const ctx: FileCtx = {
+    env,
+    deep,
     path: rel,
-    text: /\.ipynb$/i.test(rel) ? notebookText(text) : text,
+    // CRLF checkouts must split into the same paragraphs as LF ones.
+    text: (/\.ipynb$/i.test(rel) ? notebookText(text) : text).replace(/\r\n/g, "\n"),
     cls,
     fixture: FIXTURE_RE.test(rel),
     securityDoc: SECURITY_DOC_RE.test(rel),
@@ -483,7 +857,10 @@ export async function scanFile(rel: string, text: string, cls = classify(rel)): 
   scanUnicode(ctx, runs);
   const segs = scanHiddenMarkup(ctx, runs);
   if (cls.tier === "instruction" || cls.tier === "doc") scanVisibleProse(ctx, segs);
+  if (cls.tier === "instruction" || cls.tier === "doc") scanEncoded(ctx);
+  if (cls.tier === "instruction" || cls.tier === "doc") scanDeep(ctx);
   if (cls.tier === "other" || cls.tier === "exec") scanComments(ctx);
+  if (cls.tier === "other") scanDataStrings(ctx);
   return ctx.findings;
 }
 
@@ -495,14 +872,69 @@ export async function scan(opts: ScanOptions): Promise<ScanResult> {
   let filesScanned = 0;
   let bytesScanned = 0;
 
+  // A single file can be scanned too: `agent-xray report.pdf`.
+  let single: { abs: string; rel: string; isLink: boolean; size: number } | null = null;
+  try {
+    const st = await fs.stat(root);
+    if (st.isFile()) single = { abs: root, rel: nodePath.basename(root), isLink: false, size: st.size };
+  } catch { /* walk() reports nothing for a missing path */ }
+  const visible = single || opts.includeIgnored ? null : gitVisible(root);
+  const only = opts.only ? new Set(opts.only.map((p) => p.replace(/\\/g, "/"))) : null;
+  const deadline = opts.timeBudgetMs ? t0 + opts.timeBudgetMs : Infinity;
+  let partial = false;
+  // Directories that contain something to scan, plus the files themselves ("\0" + path).
+  let dirs: Set<string> | undefined;
+  const wanted = only && visible ? new Set([...only].filter((p) => visible.has(p))) : only ?? visible;
+  if (wanted) {
+    dirs = new Set<string>();
+    for (const p of wanted) {
+      dirs.add("\0" + p);
+      for (let i = p.indexOf("/"); i > 0; i = p.indexOf("/", i + 1)) dirs.add(p.slice(0, i));
+    }
+  }
+  const files = single ? (async function* () { yield single!; })() : walk(root, root, opts, undefined, dirs);
+
+  // Repo-relative file access for following script references (cached, size-capped, text only).
+  const repoRoot = single ? nodePath.dirname(root) : root;
+  const cache = new Map<string, string | null>();
+  const env: RepoEnv = {
+    read(rel) {
+      const key = nodePath.posix.normalize(rel.replace(/\\/g, "/"));
+      if (key.startsWith("..") || nodePath.isAbsolute(key)) return null;
+      if (cache.has(key)) return cache.get(key)!;
+      let out: string | null = null;
+      if (cache.size < 400) {
+        try {
+          const abs = nodePath.join(repoRoot, key);
+          const st = statSync(abs);
+          if (st.isFile() && st.size <= 512_000) {
+            const b = readFileSync(abs);
+            if (!looksBinary(b)) out = b.toString("utf8");
+          }
+        } catch { /* missing */ }
+      }
+      cache.set(key, out);
+      return out;
+    },
+  };
+
   const queue: Promise<void>[] = [];
   const LIMIT = 32;
-  for await (const f of walk(root, root, opts)) {
+  for await (const f of files) {
+    if (visible && !visible.has(f.rel)) continue;
+    if (only && !only.has(f.rel)) continue;
+    if (Date.now() > deadline) { partial = true; break; }
     const cls = classify(f.rel);
-    if (cls.tier === "exec" || cls.tier === "instruction") agentFiles.push({ file: f.rel, tier: cls.tier, agents: cls.agents });
+    if (opts.tiers && !opts.tiers.includes(cls.tier)) continue;
+    if ((cls.tier === "exec" || cls.tier === "instruction") && !BUILD_SURFACE_RE.test(f.rel)) agentFiles.push({ file: f.rel, tier: cls.tier, agents: cls.agents });
     const job = (async () => {
       await scanStructural(root, f.rel, f.abs, cls, f.isLink, findings);
       if (f.isLink) return;
+      if (isDocument(f.rel)) {
+        const n = await scanDocumentFile(f.rel, f.abs, f.size, cls, findings);
+        if (n) { filesScanned++; bytesScanned += n; }
+        return;
+      }
       if (BINARY_EXT.test(f.rel) && !/\.ipynb$/i.test(f.rel)) return;
       if (f.size > opts.maxFileBytes) {
         if (cls.tier !== "other") {
@@ -521,7 +953,8 @@ export async function scan(opts: ScanOptions): Promise<ScanResult> {
       if (looksBinary(buf)) return;
       filesScanned++;
       bytesScanned += buf.length;
-      findings.push(...(await scanFile(f.rel, buf.toString("utf8"), cls)));
+      if (opts.onProgress && filesScanned % 200 === 0) opts.onProgress(filesScanned, bytesScanned);
+      findings.push(...(await scanFile(f.rel, buf.toString("utf8"), cls, env, opts.deep)));
     })();
     queue.push(job);
     if (queue.length >= LIMIT) await Promise.all(queue.splice(0));

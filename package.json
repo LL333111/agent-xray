@@ -1,7 +1,7 @@
 {
   "name": "agent-xray",
-  "version": "0.1.0",
-  "description": "See what your AI coding agent sees. Scan any repo for hidden prompt injection and auto-executing agent configs before Claude Code, Codex, Gemini CLI, Cursor or Copilot reads it.",
+  "version": "0.2.0",
+  "description": "See what your AI coding agent sees. Scan a repo, PR, issue or PDF for hidden prompt injection and auto-executing agent config before Claude Code, Codex, Gemini CLI, Cursor or Copilot reads it.",
   "type": "module",
   "bin": {
     "agent-xray": "bin/agent-xray.js"
@@ -19,10 +19,13 @@
   },
   "scripts": {
     "build": "tsc -p .",
+    "prepare": "npm run build",
     "pretest": "tsc -p tsconfig.test.json",
     "test": "node --test \"dist-test/test/*.test.js\"",
-    "prepublishOnly": "npm run build && npm test",
-    "scan": "node bin/agent-xray.js"
+    "prepublishOnly": "npm test",
+    "scan": "node bin/agent-xray.js",
+    "bench": "node benchmarks/bench.mjs && node benchmarks/skillbench.mjs",
+    "train-deep": "npm run build && node scripts/train-deep.mjs"
   },
   "keywords": [
     "prompt-injection",
@@ -37,7 +40,13 @@
     "unicode",
     "ascii-smuggling",
     "scanner",
-    "sarif"
+    "sarif",
+    "pdf",
+    "docx",
+    "github-action",
+    "pre-commit",
+    "hooks",
+    "llm-security"
   ],
   "license": "MIT",
   "devDependencies": {

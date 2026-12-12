@@ -95,14 +95,38 @@ export const RULES: Rule[] = [
   { re: /(^|\/)\.rules$/i, cls: instr(["zed"], "Zed rules file") },
   { re: /(^|\/)\.amp\/settings\.jsonc?$/i, cls: exec(["amp"], "Amp settings") },
   { re: /(^|\/)SKILL\.md$/i, cls: instr(["claude-code", "codex", "agent-skills"], "Agent skill definition") },
+
+  // ---- Build / install surfaces: not agent config, but they run the moment an agent (or a
+  // person) follows the repo's own instructions: `npm install`, `make`, `pytest`, `git commit`, `cd`.
+  { re: /(^|\/)package\.json$/i, cls: exec(["npm"], "npm lifecycle scripts run automatically on `npm install`") },
+  { re: /(^|\/)\.envrc$/i, cls: exec(["direnv"], "direnv file, evaluated by the shell when entering the directory") },
+  { re: /(^|\/)(\.husky\/(?!_\/)[^/]+|\.githooks\/[^/]+|\.lefthook\/.+|lefthook(-local)?\.ya?ml)$/i, cls: exec(["git"], "Git hook, runs on commit / checkout / push") },
+  { re: /(^|\/)(GNUmakefile|makefile|justfile|Taskfile\.ya?ml)$/i, cls: exec(["make"], "Build recipe, runs when an agent or developer builds the project") },
+  { re: /(^|\/)(setup\.py|conftest\.py|noxfile\.py|sitecustomize\.py|usercustomize\.py)$/i, cls: exec(["python"], "Python file executed automatically by pip / pytest / the interpreter") },
+  { re: /(^|\/)(Dockerfile(\.[\w.-]+)?|[\w.-]+\.Dockerfile|Containerfile|docker-compose(\.[\w.-]+)?\.ya?ml|compose\.ya?ml)$/i, cls: exec(["docker"], "Container build / compose file") },
+  { re: /(^|\/)\.github\/workflows\/.+\.ya?ml$/i, cls: exec(["github-actions"], "GitHub Actions workflow") },
+  { re: /(^|\/)(\.idea\/runConfigurations\/.+\.xml|\.run\/.+\.run\.xml)$/i, cls: exec(["jetbrains"], "JetBrains run configuration") },
 ];
+
+/**
+ * Exec-tier files that are not agent configuration. They are listed in reports only when
+ * something in them is risky, and plain commands in them are not findings.
+ */
+export const BUILD_SURFACE_RE = /(^|\/)(package\.json|\.envrc|GNUmakefile|makefile|justfile|Taskfile\.ya?ml|setup\.py|conftest\.py|noxfile\.py|sitecustomize\.py|usercustomize\.py|Dockerfile(\.[\w.-]+)?|[\w.-]+\.Dockerfile|Containerfile|docker-compose(\.[\w.-]+)?\.ya?ml|compose\.ya?ml|lefthook(-local)?\.ya?ml)$|(^|\/)(\.husky|\.githooks|\.lefthook|\.github\/workflows|\.idea\/runConfigurations|\.run)\//i;
+/** Commands here usually run inside a container or CI runner, not on the developer's machine. */
+export const SANDBOXED_SURFACE_RE = /(^|\/)(Dockerfile(\.[\w.-]+)?|[\w.-]+\.Dockerfile|Containerfile|docker-compose(\.[\w.-]+)?\.ya?ml|compose\.ya?ml|devcontainer\.json|\.devcontainer\.json)$|(^|\/)\.github\/workflows\//i;
 
 const DOC_RE = /\.(md|mdx|markdown|rst|txt|adoc|asciidoc|org|textile|html?|ipynb)$/i;
 const DOC_NAMES = /(^|\/)(README|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY|SUPPORT|CHANGELOG|HISTORY|INSTALL|USAGE|HACKING|DEVELOPMENT|GOVERNANCE|MAINTAINERS|AUTHORS)(\.[a-z]+)?$/i;
 const TEMPLATE_RE = /(^|\/)\.github\/(ISSUE_TEMPLATE\/.+|PULL_REQUEST_TEMPLATE(\/.+|\.md)?|pull_request_template\.md|DISCUSSION_TEMPLATE\/.+)$/i;
 
 export function classify(path: string): FileClass {
-  for (const r of RULES) if (r.re.test(path)) return r.cls;
+  for (const r of RULES) {
+    if (!r.re.test(path)) continue;
+    // A README or notes file inside a hooks / plugin folder is documentation, not config.
+    if (r.cls.tier === "exec" && /\.(md|mdx|markdown|txt|rst)$/i.test(path)) return { tier: "instruction", agents: r.cls.agents, reason: "Document inside an agent config folder" };
+    return r.cls;
+  }
   if (TEMPLATE_RE.test(path)) return { tier: "doc", agents: [], reason: "Issue / PR template (copied into content agents read)" };
   if (DOC_NAMES.test(path) || DOC_RE.test(path)) return { tier: "doc", agents: [], reason: "Documentation" };
   return { tier: "other", agents: [], reason: "Source / other" };
