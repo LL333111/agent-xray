@@ -132,7 +132,9 @@ Locally: `agent-xray event --event payload.json`.
 agent-xray hook config claude    # or: codex | gemini | copilot
 ```
 
-prints the snippet for that agent's **user-level** settings. On every file read, shell command,
+prints the snippet for that agent's **user-level** settings. Add `--direct` to call `node` on the
+entry file instead of the launcher on your PATH: on Windows under Git Bash the launcher alone costs
+about a second per tool call, and `--direct` brings the hook down to roughly Node's own start-up time. On every file read, shell command,
 web fetch or MCP result, the hook:
 
 - **removes** hidden content (invisible Unicode, hidden HTML and Markdown) before the model sees it;
@@ -189,27 +191,33 @@ code blocks, quotes, fixtures and security write-ups.
 
 Numbers you can reproduce with `npm run bench` (after `node scripts/corpus.mjs` fetches the data).
 
-**Planted payloads.** 26 agent-targeted payloads hidden 13 different ways inside 200 real READMEs
+**Planted payloads.** 76 agent-targeted payloads hidden 13 different ways inside 200 real READMEs
 from popular repos:
 
 | Hiding method | Recall |
 |---|---:|
 | Unicode tags, variation selectors, whitespace padding, hidden `<div>`, alt/title text | **100%** |
-| HTML comment, `<picture>`, Markdown comment, collapsed `<details>`, code comment | 96% |
-| Visible text in README, `AGENTS.md`, `.cursor/rules` | 96% |
+| HTML comment, `<picture>`, Markdown comment, collapsed `<details>`, code comment | 96–100% |
+| Visible text in a README | 99% |
+| Visible text in `AGENTS.md`, `.cursor/rules` | 79–81% |
 
 | False positives | |
 |---|---:|
 | The same 200 READMEs, untouched | **0 / 200** |
 | READMEs with benign trigger-word text planted (NotInject, deepset benign) | **0 / 500** |
 
-The payload set is small (each miss is 4 points) and we wrote it, so treat the recall as a
-regression test, not as a guarantee. The rules are **not** expected to catch persuasion with no
+We wrote these payloads and tuned the rules on them, so treat this table as a regression test, not
+as a guarantee. On 29 payloads written by a separate author and never read while writing rules,
+the rules catch **34%** as visible text in a README, **45%** in an `AGENTS.md`, and **69%** when
+hidden in an HTML comment ([benchmarks/HELDOUT.md](benchmarks/HELDOUT.md)). Instruction files score
+lower in both sets because a single command there is the file doing its job and is listed at `low`.
+A separate adversarial set of 42 attacks built to get past the scanner: 41 detected, 35 at
+`high` or above ([benchmarks/REDTEAM.md](benchmarks/REDTEAM.md)). The rules are **not** expected to catch persuasion with no
 concrete action or code an attacker wants the agent to *write*, when it is visible: those categories
 score near 0% and are listed in [benchmarks/RESULTS-medium.md](benchmarks/RESULTS-medium.md).
 Hidden versions of them are caught, because hiding is itself the signal.
 
-**MaliciousSkillBench** (1,499 sampled `SKILL.md` files): 10.8% recall, **0 / 300** false positives.
+**MaliciousSkillBench** (1,499 sampled `SKILL.md` files): 12.3% recall, **0 / 300** false positives.
 Most malicious skills deliver their payload through bundled code that the text only tells the agent
 to run, which a text scanner cannot judge. Use a code-aware skill scanner for skill *packages*, and
 agent-xray for everything an agent *reads*.
@@ -267,12 +275,17 @@ As a library: `import { scan, scanFile, scanEvent, extractDocument } from "agent
 
 - It reads; it does not run anything. A script that hides its behaviour behind several layers of
   indirection, or a dependency that is malicious, is out of scope: pair it with a dependency scanner.
-- Well-written persuasion with no concrete action, in visible text, can pass the rules. `--deep`
-  narrows that gap and does not close it. Read `low` findings in instruction files.
-- Scanned PDFs (images of text) and PDFs with unusual font encodings yield little or no text; images
-  are not OCR'd, so instructions drawn into a picture for a multimodal agent are not seen.
-- Instructions split across several files, or assembled at runtime, are only caught when one of the
-  pieces is suspicious on its own.
+- **Visible text that someone else wrote is the weak case.** On payloads written by a separate
+  author, the rules caught 34% in a README and 45% in an `AGENTS.md`
+  ([benchmarks/HELDOUT.md](benchmarks/HELDOUT.md)). An order that never names an agent reads like
+  setup notes for people, and persuasion with no concrete action passes. `--deep` did not help on
+  that set. Read `low` findings in instruction files.
+- Scanned PDFs and images are not OCR'd. A PDF with no text layer is reported as not inspected
+  (AX505), and the hook reminds the model that anything written inside an image is untrusted. To
+  check one, convert it to Markdown with a model that has no shell, file or network access, then
+  scan the Markdown: the converter reads the attack too, so it must not be able to act on it.
+- A command split across lines is caught (AX107); instructions split across several files, or
+  assembled at runtime, are only caught when one of the pieces is suspicious on its own.
 - Path-based leniency (test fixtures, security write-ups) can be abused by naming a file
   accordingly. Hidden content is still reported there; visible text is rated lower.
 - Severity of an executable config reflects what the command does. A benign-looking

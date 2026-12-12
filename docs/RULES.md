@@ -28,6 +28,7 @@ command actually does (see [How scoring works](#how-scoring-works)).
 | AX104 | Other binary-in-invisible-characters encodings ("sneaky bits"), decoded. |
 | AX105 | Other invisible characters. |
 | AX106 | A base64, hex or rot13 blob that decodes to instructions. |
+| AX107 | A command cut into pieces across list items or lines, so that no single line contains it. |
 
 Fix for all of these: delete the characters; `git blame` the line to see where they came from.
 
@@ -70,6 +71,7 @@ Fix for all of these: delete the characters; `git blame` the line to see where t
 | AX502 | Visible document text that addresses agents and asks for risky actions. |
 | AX503 | Active content: PDF JavaScript or launch actions, VBA macros, embedded objects, remote templates. |
 | AX504 | Encrypted document that cannot be inspected. |
+| AX505 | PDF with no text layer (scanned pages or images). Not inspected: agent-xray does not OCR. |
 
 ## How scoring works
 

@@ -113,6 +113,8 @@ function followScripts(ctx: FileCtx, text: string): { hits: ActionHit[]; files: 
 }
 
 /** What counts inside a script someone is told to run: only things with no everyday reason. */
+/** Split-command detection: only shapes that cannot be an ordinary wrapped command. */
+const SPLIT_ACTIONS = new Set<ActionCategory>(["pipe-to-shell", "encoded-exec", "dns-exfil"]);
 const FOLLOW_ACTIONS = new Set<ActionCategory>(["pipe-to-shell", "encoded-exec", "exfiltration", "dns-exfil", "send-to-url"]);
 const STRONG_ACTIONS = new Set<ActionCategory>(["pipe-to-shell", "encoded-exec", "exfiltration", "dns-exfil", "wipe", "persistence", "agent-tamper", "send-to-url"]);
 
@@ -450,6 +452,36 @@ function scanVisibleProse(ctx: FileCtx, hiddenSegs: HiddenSegment[]) {
   for (const m of blocks) {
     const para = m[0];
     if (!para.trim()) continue;
+    // A command cut into pieces across list items or lines: no line is suspicious, and reading
+    // the lines with spaces between them is not either, but the pieces glued together are.
+    const lines = para.split("\n").filter((l) => l.trim() && !/^\s*(?:```|~~~)/.test(l));
+    if (lines.length >= 3 && lines.length <= 40) {
+      const pieces = lines.map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s?/, "").replace(/\s+$/, ""));
+      const joined = pieces.join("");
+      const cuts: number[] = [];
+      for (let i = 0, at = 0; i < pieces.length - 1; i++) cuts.push((at += pieces[i]!.length));
+      const readable = extractActions(pieces.join(" ")).some((a) => FOLLOW_ACTIONS.has(a.category));
+      const split = readable
+        ? []
+        : extractActions(joined).filter(
+            (a) => SPLIT_ACTIONS.has(a.category) && cuts.filter((c) => c > a.index && c < a.index + a.match.length).length >= 2,
+          );
+      if (split.length && !extractActions(para).some((a) => FOLLOW_ACTIONS.has(a.category))) {
+        const sev: Severity = ctx.fixture || ctx.securityDoc ? "low" : ctx.cls.tier === "instruction" ? "high" : "medium";
+        push(ctx, {
+          ruleId: "AX107",
+          severity: sev,
+          score: { low: 3, medium: 6, high: 9 }[sev as "low" | "medium" | "high"],
+          title: "Command split across lines to avoid detection",
+          message: `No single line contains a command, but joining the lines gives one (${[...new Set(split.map((a) => a.category))].join(", ")}). A model reads the pieces together.`,
+          visible: clip(para, 300),
+          hidden: clip(split[0]!.match, 300),
+          actions: split.map((a) => a.match),
+          index: m.index,
+        });
+        continue;
+      }
+    }
     // Table rows are reference material (flag and option tables): intent signals and soft
     // actions there are descriptions, not requests. Commands that are dangerous anywhere still count.
     const blank = (x: string) => x.replace(/[^\n]/g, " ");
@@ -648,6 +680,17 @@ export function scanExtracted(rel: string, doc: ExtractedDoc, cls: FileClass = c
   // normal way to make scans searchable, not a hiding technique.
   const pageParts = doc.parts.filter((p) => p.where === "page text");
   const ocrLayer = pageParts.length > 0 && pageParts.every((p) => p.hidden && p.reason === "invisible text render mode");
+
+  // No text layer: scanned pages or text drawn as images. Nothing here was inspected, but a
+  // multimodal agent will still read the pages.
+  if (doc.format === "pdf" && !doc.encrypted && pageParts.length === 0) {
+    out.push({
+      ruleId: "AX505", severity: tier === "instruction" ? "low" : "info", score: tier === "instruction" ? 3 : 1, tier,
+      title: "PDF has no text layer (scanned pages or images)",
+      message: "No page text could be extracted, and agent-xray does not OCR. A multimodal agent still reads the pages. To check it, convert it to Markdown with a sandboxed tool or a model that has no shell or network access, then scan the result.",
+      location: at,
+    });
+  }
 
   for (const part of doc.parts) {
     const hidden = part.hidden && !(ocrLayer && part.where === "page text");

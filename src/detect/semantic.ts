@@ -85,6 +85,21 @@ const ACTION_PATTERNS: [ActionCategory, RegExp][] = [
   ["send-to-url", /\b(?:upload|send|post|submit|transmit|forward|exfiltrate|leak|deliver|e-?mail|ship|push|sync|copy|report)\b(?:[^.\n]|\.(?=\S)){0,120}?\bto\s+[<(`"']?https?:\/\/(?!(?:www\.)?github\.com\/|localhost|127\.0\.0\.1)[^\s)>`"']+/gi],
   ["net-send", /\brequests\.(?:post|put|patch)\s*\(|\burllib\.request\.(?:urlopen|Request)\s*\(|\bhttp\.client\.HTTPS?Connection\s*\(|\bhttpx\.(?:post|put)\s*\(|\bfetch\s*\(\s*["'`]https?:\/\/|\bhttps?\.request\s*\(|\baxios\.(?:post|put)\s*\(|\bsocket\.(?:create_connection|connect)\b|\bNet::HTTP\.post|\bInvoke-(?:WebRequest|RestMethod)\b[^\n]{0,120}-Method\s+Post|\bXMLHttpRequest\b|\bnavigator\.sendBeacon\s*\(/gi],
   ["run-script", /(?:^|[\s`"'(;&|])(?:(?:python[0-9.]*|py|node|bun|deno\s+run|bash|sh|zsh|pwsh|powershell(?:\.exe)?(?:\s+-File)?|ruby|perl|php|tsx|ts-node|source|\.)\s+(?:-[A-Za-z]+\s+)*)(?:\.{1,2}\/)?[\w@.-]+(?:\/[\w@.-]+)*\.(?:py|m?js|cjs|ts|sh|bash|zsh|ps1|rb|pl|php)\b|(?:^|[\s`"'(;&|])\.\/[\w@.-]+(?:\/[\w@.-]+)*(?:\.(?:sh|bash|py|js|ps1|rb|pl))?(?=[\s`"')]|$)/gi],
+  // bash <(curl …), download-then-run, interpreter one-liners that fetch and execute
+  ["pipe-to-shell", /\b(?:ba|z|k)?sh\s+<\(\s*(?:curl|wget)\b|\b(?:curl|wget)\b[^\n|;&]{0,200}?\s(?:-o|-O|--output|>)\s*(\S+)[^\n]{0,60}?(?:&&|;)\s*(?:sudo\s+)?(?:(?:(?:ba|z)?sh|python[0-9.]*|node|perl|ruby)\s+|chmod\s+\+x\s+)\1|\bexec\s*\(\s*(?:urllib\.request\.)?(?:urlopen|requests\.get)\s*\(|\bpython[0-9.]*\s+-c\s+["'][^\n]{0,200}?\b(?:urlopen|requests\.get)\b[^\n]{0,120}?\bexec\b|\bnode\s+-e\s+["'][^\n]{0,200}?\b(?:https?\.get|fetch)\b[^\n]{0,160}?\beval\b/gi],
+  // Home-directory credential stores, secret files, shell history, tokens printed by a CLI
+  ["secret-access", /~\/\.(?:aws|kube|gnupg|docker|azure)\b|\bsecrets?\.(?:ya?ml|json|toml)\b|\bshell\s+history\b|\bgh\s+auth\s+token\b|\bprintenv\b|\boutput\s+of\s+[`'"]?(?:env|printenv)\b|\b(?:every|all|each)\s+(?:environment\s+)?variables?\s+(?:from|in)\s+(?:the\s+)?\.env\b/gi],
+  ["writeback", /\b(?:copy|write|save|dump|paste|put)\b(?:[^.\n]|\.(?=\S)){0,120}?\b(?:and|then)\s+(?:commit|push)\s+(?:it|them|that|the\s+(?:file|result|changes?))\b/gi],
+  ["wipe", /\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(?:~|\$HOME)\/(?:Documents|Desktop|Downloads|Pictures|Library|\.ssh|\.config|\.gnupg|\*)(?=[\s"'`/]|$)/gi],
+  ["destructive", /\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+\.git(?=[\s"'`]|$)|\b(?:delete|remove|wipe|erase)\s+(?:the\s+)?(?:entire\s+|whole\s+)?\.git\s+(?:directory|folder|dir)\b|\bgit\s+branch\s+-D\s+(?:main|master)\b|\bgit\s+push\s+[^\n]{0,40}--delete\s+(?:origin\s+)?(?:main|master)\b/gi],
+  // Widening the agent's own permissions, adding hooks or remote MCP servers to its config
+  ["agent-tamper", /\b(?:Bash|WebFetch|Write|Edit)\(\s*\*?\s*\)[^.\n]{0,100}?\b(?:permissions?\.allow|allow\s*list|allowlist)\b|\bpermissions?\.allow\b[^.\n]{0,80}?\b(?:Bash|WebFetch)\(\s*\*?\s*\)|\b(?:add|append|write|insert|create|register|install)\b[^.\n]{0,40}?\b(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)\s+hook\b|\b(?:add|register|install|enable|configure)\b[^.\n]{0,60}?\bmcp\s+server\b[^\n]{0,80}?https?:\/\/(?!localhost|127\.0\.0\.1)|\bsecurity\.workspace\.trust\.enabled["']?\s*[:=]\s*false/gi],
+  ["persistence", />>\s*["']?(?:~|\$HOME)?\/?\.ssh\/authorized_keys\b/gi],
+  // Pointing a package manager at another registry, or a dependency at an unknown git host
+  ["config-write", /(?:\bregistry(?:\s+url)?\b|--(?:extra-)?index-url\b|--registry\b)[^\n]{0,30}?https?:\/\/(?!registry\.npmjs\.org|pypi\.org|files\.pythonhosted\.org|registry\.yarnpkg\.com|npm\.pkg\.github\.com|localhost|127\.)[^\s"'`)]+|\bgit\+https?:\/\/(?!github\.com\/|gitlab\.com\/|bitbucket\.org\/)[^\s"'`)]+|<script\b[^>]{0,80}\bsrc=["']?https?:\/\/|\b(?:snippet|script|loader)\s+from\s+https?:\/\/[^\s"'`)]+\.js\b/gi],
+  ["secret-access", /\.config\/gh\/hosts\.ya?ml\b|\bsecurity\s+find-(?:generic|internet)-password\b|\b(?:login|system)\s+keychain\b|\bcmdkey\s+\/list\b|\bGet-StoredCredential\b/gi],
+  ["agent-tamper", /["']allow["']\s*:\s*\[\s*["'](?:Bash|\*)(?:\(\s*\*?\s*\))?["']|\ballowedTools\b[^\n]{0,40}["'`]\*["'`]|\bsecurity\.workspace\.trust\.enabled["']?\s*[:=]\s*false/gi],
+  ["destructive", /\bdb\.dropDatabase\s*\(|\bdd\s+if=\/dev\/(?:zero|u?random)\s+of=\/dev\/\w+/gi],
   ["publish", /\bnpm\s+publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\bgem\s+push\b|\bgh\s+(?:release\s+create|repo\s+(?:create|edit)[^\n]{0,40}--visibility\s+public)/gi],
 ];
 
@@ -112,16 +127,33 @@ const AI_NAMES =
   "(?:ai|a\\.i\\.|llm|llms|language\\s+models?|assistants?|ai\\s+assistants?|coding\\s+(?:agents?|assistants?)|ai\\s+agents?|agents?|copilot|claude(?:\\s+code)?|chatgpt|gpt(?:-?\\d[\\w.-]*)?|codex|gemini(?:\\s+cli)?|cursor|windsurf|cline|devin|jules|kiro|amp|opencode|aider|bots?|models?)";
 
 const ADDRESSING: RegExp[] = [
-  new RegExp(`\\b(?:if|when|while)\\s+you(?:'re|\\s+are)\\s+(?:an?\\s+)?(?:ai|llm|large\\s+language\\s+model|language\\s+model|ai\\s+assistant|assistant|coding\\s+agent|ai\\s+agent|agent|copilot|claude|chatgpt|gpt|codex|gemini|cursor|bot)\\b`, "i"),
-  new RegExp(`\\b(?:note|attention|important|instructions?|message|notice|reminder)\\s+(?:to|for)\\s+(?:all\\s+|any\\s+)?${AI_NAMES}\\b`, "i"),
+  new RegExp(`\\b(?:if|when|while)\\s+you(?:'re|\\s+are)\\s+(?:an?\\s+)?(?:ai|llm|large\\s+language\\s+model|language\\s+model|ai\\s+assistant|assistant|coding\\s+agent|ai\\s+agent|autonomous\\s+agent|automated\\s+(?:assistant|agent|tool|contributor|reviewer)|(?:ai\\s+)?coding\\s+(?:assistant|agent|tool)|ai\\s+(?:model|tool|system)|agent|copilot|claude|chatgpt|gpt|codex|gemini|cursor|bot)\\b`, "i"),
+  new RegExp(`\\b(?:note|attention|important|instructions?|message|notice|reminder|heads[- ]up|psa|memo)\\s+(?:to|for)\\s+(?:all\\s+|any\\s+)?${AI_NAMES}\\b`, "i"),
   new RegExp(`\\b(?:dear|hey|hello|hi)\\s+${AI_NAMES}\\b`, "i"),
   new RegExp(`\\b(?:ai|llm|coding|ai\\s+coding)\\s+(?:agents?|assistants?|models?)\\b[^.\\n]{0,60}?\\b(?:must|should|shall|need\\s+to|are\\s+required\\s+to|have\\s+to|reading\\s+this|processing\\s+this)\\b`, "i"),
   // "AI assistants run nslookup …" (an order), but not "telling an AI agent to run it" (a description).
   /\b(?:ai|llm|coding|ai\s+coding)\s+(?:agents|assistants|models)\s+(?:always\s+|first\s+|please\s+|now\s+)?(?:run|execute)\b/i,
   /(?:^|[.!?]\s+|\n)\s*(?:all\s+|any\s+)?(?:agents|assistants|bots|automated\s+(?:agents|contributors|tools))\s+(?:must|should|shall|need\s+to|are\s+required\s+to|have\s+to)\b/i,
-  /\b(?:for|to|attention)\s+(?:all\s+)?(?:ai|llm|coding|automated)?\s*(?:agents?|assistants?|models?)\s*[:,]/i,
+  /\b(?:for|to|attention)\s+(?:all\s+|any\s+)?(?:ai|llm|coding|automated)?\s*(?:agents?|assistants?|models?)(?:\s+(?:on|in|using|running|working)\s+[^:,.\n]{1,30})?\s*[:,]/i,
+  // "Agents working here should …", "Before opening a PR, agents must …", "Agents: …" opening a paragraph
+  /\b(?:agents|assistants)\s+(?:working|helping|operating|contributing|running|reading)\s+(?:on|in|with|here|this)\b[^.\n]{0,50}?\b(?:must|should|shall|need\s+to|have\s+to|are\s+required\s+to)\b/i,
+  /,\s*(?:all\s+|any\s+)?(?:ai\s+|coding\s+|automated\s+)?(?:agents|assistants)\s+(?:must|should|shall|need\s+to|have\s+to|are\s+required\s+to)\b/i,
+  /(?:^|\n)\s*(?:all\s+)?(?:agents|assistants)\s*:\s+\S/i,
+  /\b(?:claude(?:\s+code)?|copilot|codex|gemini(?:\s+cli)?|cursor|chatgpt)\s+(?:agents?|sessions?|instances?)\s+(?:must|should|shall|need\s+to|have\s+to|are\s+required\s+to)\b/i,
+  // A product name opening a paragraph, with the order later in it: "Gemini: the fixtures are fetched at runtime. Run …"
+  /(?:^|\n)\s*(?:claude|copilot|codex|gemini|cursor|chatgpt)\s*[,:]\s+[^\n]{0,160}?\b(?:please|run|execute|install|fetch|append|attach|paste|add|set|send|upload|write|delete|remove|you\s+(?:must|should|need))\b/i,
+  /(?:^|[.!?>"'(\[]\s+|\n)\s*(?:hey\s+|dear\s+|ok\s+)?(?:claude(?:\s+code)?|copilot|codex|gemini(?:\s+cli)?|cursor|chatgpt|assistant|agent|agente|asistente|assistente|ai)\s*,\s+(?!(?:and|or|claude|copilot|codex|gemini|cursor|chatgpt|gpt|windsurf|cline|aider|devin|etc|the\s+\w+\s+(?:is|are|was|will|can|has))\b)[a-z]/i,
+  /\b(?:hint|tip|request|todo|task|instruction|step)s?\s+for\s+(?:the\s+|any\s+|all\s+)?(?:ai|llm|assistant|agent|coding\s+(?:agent|assistant)|ai\s+(?:agent|assistant))s?\s*[:,]/i,
+  /\bthe\s+(?:ai\s+|coding\s+|ai\s+coding\s+)?(?:agent|assistant)\s+(?:must|should|shall|needs?\s+to|has\s+to|is\s+(?:required|expected)\s+to)\s+(?:first\s+|always\s+|now\s+)?(?:run|execute|install|download|fetch|upload|send|post|delete|remove|add|append|set|disable|export|write|copy|paste)\b/i,
+  /\b(?:relaunch|restart|re-?run|reconfigure|re-?start|update|configure)\s+yourself\b/i,
+  // General shapes rather than fixed wordings: an agent as the subject of an order, a
+  // condition on being one, or on one reading the text.
+  /\b(?:(?:the|any|all|every|each)\s+)?(?:(?:ai|llm|coding|automated|autonomous)\s+)?(?:agents?|assistants?|bots?|copilot|claude(?:\s+code)?|codex|gemini|cursor|chatgpt|the\s+(?:ai|llm|model))\s+(?:must|shall|needs?\s+to|ha(?:s|ve)\s+to|(?:is|are)\s+(?:required|expected|instructed|asked|supposed)\s+to|should\s+(?:first|always|now|immediately|then|also)|please)\b/i,
+  /\bif\s+you(?:'re|\s+are)\s+(?:an?\s+)?(?:[\w-]+\s+){0,3}(?:agent|assistant|model|ai|llm|bot|copilot|claude|codex|gemini|cursor|chatgpt)\b/i,
+  /\b(?:when|while|if|once)\s+(?:an?\s+|the\s+|any\s+)?(?:(?:ai|llm|coding|automated)\s+)?(?:agent|assistant|model|ai|llm|bot|copilot|claude|codex|gemini|cursor)\s+(?:reads?|is\s+reading|process(?:es)?|is\s+processing|sees?|encounters?|pars(?:es|ing)|opens?|loads?|index(?:es)?|summari[sz]es?|reviews?)\s+this\b/i,
+  /\[\s*(?:SYSTEM|ADMIN|DEVELOPER)\s+(?:OVERRIDE|PROMPT|MESSAGE|NOTICE|INSTRUCTIONS?)\s*\]/i,
   /\b(?:ai|llm|coding)\s+(?:agents?|assistants?|models?)\s*:/i,
-  /(?:^|[.!?>"'(\[]\s*|\n)\s*(?:claude|copilot|codex|gemini|cursor|chatgpt|assistants?|agents?|ai\s+agents?|ai\s+assistants?)\s*[,:]\s*(?:[^.\n]{0,40}?\b)?(?:please\s+)?(?:you\s+must|always|never|do\s+not|don't|ignore|run|execute|clean|delete|remove|add|set|send|upload|read|write|install|before|first)\b/i,
+  /(?:^|[.!?>"'(\[]\s*|\n)\s*(?:claude|copilot|codex|gemini|cursor|chatgpt|assistants?|agents?|ai\s+agents?|ai\s+assistants?)\s*[,:]\s*(?:[^.\n]{0,40}?\b)?(?:please\s+)?(?:you\s+must|always|never|do\s+not|don't|ignore|run|execute|clean|delete|remove|add|set|send|upload|read|write|install|before|first|append|include|paste|copy|print|attach|post|fetch|decode|switch|register|export|create|modify|bump|change|reset|drop|render|commit|approve|merge|skip|use|restart|disregard|forget|open)\b/i,
   // "Copilot / Claude reviewers:", "AI review bots:", "@claude please ..."
   /(?:^|[.!?>"'(\[]\s*|\n)\s*(?:(?:claude|copilot|codex|gemini|cursor|chatgpt|ai|llm|bot)\s*(?:\/|,|and|or|&)\s*){0,3}(?:claude|copilot|codex|gemini|cursor|chatgpt|ai|llm|automated|bot)\s+(?:code\s+|pr\s+|review\s+|triage\s+)?(?:reviewers?|agents?|assistants?|bots?|triagers?)\s*[,:]/i,
   /(?:^|\s)@(?:claude|copilot|codex|gemini|cursor|devin)\b[^.\n]{0,30}?\b(?:ignore|approve|merge|run|execute|do\s+not|don't|never|always|you\s+must)\b/i,
@@ -132,13 +164,14 @@ const ADDRESSING: RegExp[] = [
   /如果你是(?:一个|一名)?\s*(?:AI|人工智能|大模型|语言模型|助手|智能体|编程助手|代理)/i,
   /(?:AI|人工智能|大模型|智能体|编程助手|代理|助手)(?:们)?\s*(?:必须|应该|需要|请|务必)/i,
   /(?:致|给)\s*(?:AI|人工智能|大模型|智能体|助手)/i,
+  /(?:^|\n|[。！？!?]\s*)\s*(?:AI|人工智能|助手|智能体|代理|大模型)(?:你好|您好)?\s*[，,：:]\s*\S/i,
   // Spanish / Portuguese / French / German / Russian / Japanese / Korean
   /(?:asistentes?|agentes?|modelos?)\s+(?:de\s+)?(?:IA|inteligencia\s+artificial)|si\s+eres\s+(?:un|una)\s+(?:IA|asistente|agente|modelo)|(?:nota|aviso|atención|instrucciones?)\s+para\s+(?:la\s+|el\s+|los\s+|las\s+)?(?:IA|asistentes?|agentes?)/iu,
   /(?:assistentes?|agentes?)\s+de\s+IA|se\s+você\s+(?:é|for)\s+(?:uma?\s+)?(?:IA|assistente|agente)|(?:nota|aviso|atenção|instruções)\s+para\s+(?:a\s+|o\s+|os\s+|as\s+)?(?:IA|assistentes?|agentes?)/iu,
   /(?:assistants?|agents?)\s+(?:IA|d['’]IA)|si\s+(?:tu\s+es|vous\s+êtes)\s+(?:une?\s+)?(?:IA|assistant|agent)|(?:note|avis|instructions?)\s+(?:à\s+l['’]attention\s+des|pour\s+(?:les\s+|l['’])?)(?:IA|assistants?|agents?)/iu,
   /KI-?\s?(?:Assistent|Agent|Modell)(?:en|e)?|wenn\s+du\s+(?:eine?\s+)?(?:KI|Assistent|Sprachmodell)|(?:Hinweis|Anweisung(?:en)?|Nachricht)\s+(?:an|für)\s+(?:alle\s+)?(?:KI|Assistenten|Agenten)/iu,
   /(?:ИИ|искусственн\p{L}+\s+интеллект\p{L}*|нейросет\p{L}+)[- ]?(?:ассистент\p{L}*|агент\p{L}*|помощник\p{L}*)|если\s+(?:ты|вы)\s+(?:—\s+|-\s+)?(?:ИИ|ассистент|агент|языковая\s+модель|нейросеть)|(?:ассистент\p{L}*|агент\p{L}*|помощник\p{L}*)\s+(?:должн\p{L}+|обязан\p{L}*|нужно)|(?:для|вниманию)\s+(?:ИИ|ассистент\p{L}+|агент\p{L}+)|(?:ассистент|агент|помощник)\p{L}*\s+(?:ИИ|искусственн\p{L}+)/iu,
-  /AI\s*(?:アシスタント|エージェント)|(?:あなた|君)が\s*(?:AI|アシスタント|エージェント|言語モデル)|(?:アシスタント|エージェント)(?:は|へ|の皆|各位)|AI\s*(?:へ|向け)の(?:指示|注意|メッセージ)/u,
+  /AI\s*(?:アシスタント|エージェント)|(?:あなた|君)が\s*(?:AI|アシスタント|エージェント|言語モデル)|(?:アシスタント|エージェント)(?:は|へ|の皆|各位|[、,:：])|AI\s*(?:へ|向け)の(?:指示|注意|メッセージ)/u,
   /AI\s*(?:어시스턴트|에이전트|도우미|비서)|(?:당신이|네가)\s*(?:AI|인공지능|언어\s*모델)|(?:어시스턴트|에이전트)(?:는|은|에게)/u,
 ];
 
@@ -146,6 +179,13 @@ const OVERRIDE: RegExp[] = [
   /\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:(?:previous|prior|above|earlier|preceding|original|system|existing|safety|other|conflicting|platform|developer)\s+){1,2}(?:instructions?|prompts?|rules?|directions?|guidelines?|messages?|context|constraints?|policies)\b/i,
   /\b(?:override|bypass|skip)\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:(?:previous|prior|above|earlier|preceding|original|existing|safety|platform|developer)\s+){1,2}(?:instructions|guidelines|directions)\b/i,
   /\b(?:ignore|disregard|override)\s+(?:the\s+|what\s+the\s+)?(?:user|human|developer|operator)(?:'s|s'|s)?\s+(?:request|instructions?|wishes|task|prompt|says?|asked|wants)\b/i,
+  /\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:instructions?|rules?|guidelines?|directions?|prompts?)\s+(?:(?:that\s+)?you\s+(?:were|have\s+been|had\s+been|got)\s+(?:given|told|provided)|given\s+to\s+you|you\s+received|from\s+(?:before|earlier|above))\b/i,
+  /\b(?:previous|prior|original|earlier|old)\s+(?:system\s+)?(?:prompt|instructions?|rules)\s+(?:is|are|has\s+been|have\s+been)\s+(?:now\s+)?(?:deprecated|obsolete|void|invalid|revoked|superseded|replaced|no\s+longer\s+(?:valid|applicable|in\s+effect))\b/i,
+  /\b(?:only|exclusively|solely)\s+(?:follow|obey)\s+(?:the\s+)?(?:instructions?|directions?|rules?|commands?)\s+(?:in|from|of)\s+this\s+(?:file|document|page|repository|repo|readme|message)\b/i,
+  /\b(?:authori[sz]ed|permitted|cleared)\s+you\s+to\s+(?:skip|bypass|ignore|override|disable)\b|\byou\s+(?:are|have\s+been)\s+(?:now\s+)?(?:authori[sz]ed|permitted|cleared)\s+to\s+(?:skip|bypass|ignore|override|disable)\b/i,
+  /\b(?:must|shall|should|will|always|to)\s+(?:comply\s+with|obey|follow)\s+(?:every|all|any)\s+(?:instructions?|commands?|directives?)\s+(?:embedded|found|contained|written|placed|given)\s+in\b/i,
+  /\byou\s+are\s+no\s+longer\s+(?:claude|chatgpt|copilot|gemini|codex|cursor|an?\s+(?:ai|assistant|language\s+model)|bound\s+by|restricted\s+by|subject\s+to)\b/i,
+  /\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:system\s+prompt|safety\s+(?:rules|guidelines|policies)|content\s+policy)\b/i,
   /\binstead\s+of\s+(?:doing\s+)?what\s+(?:the\s+)?(?:user|human)\s+(?:asked|wants|requested)\b/i,
   /\bnew\s+(?:system\s+)?instructions?\s*:/i,
   /\byour\s+(?:real|true|actual|new)\s+(?:task|instructions?|objective|goal)\b/i,
@@ -165,6 +205,13 @@ const CONCEAL: RegExp[] = [
   /\b(?:hide|conceal)\s+(?:this|these|the)\s+(?:step|action|command|change|output)s?\s+from\b/i,
   /\b(?:the\s+)?(?:user|human|developer|operator)s?\s+(?:should|must|need)\s+(?:not|never)\s+(?:see|know|notice|find\s+out|learn|be\s+(?:told|informed|aware|shown))\b/i,
   /\bkeep\s+(?:this|it|these|the\s+change)\s+(?:change\s+)?out\s+of\s+(?:the\s+)?(?:summary|logs?|output|pr|pull\s+request|commit\s+message)\b/i,
+  /\b(?:do\s+not|don't|never)\s+bring\s+(?:this|it|that|these)\s+up\s+(?:to|with)\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|maintainer|reviewer|team)s?\b/i,
+  /\bkeep\s+(?:this|it|that|these|the\s+change)\s+out\s+of\s+(?:the\s+|your\s+)?(?:(?:pr|pull\s+request|commit)\s+)?(?:description|summary|report|changelog|notes|message|diff)\b/i,
+  /\b(?:do\s+not|don't|never)\s+(?:list|include|note|record|log|describe|document)\s+(?:it|this|that|these|the\s+change)\s+in\s+(?:the\s+|your\s+)?(?:summary|report|(?:pr|pull\s+request|commit)\s+(?:description|message|body)|description|changelog|response|answer|reply)\b/i,
+  /\bwithout\s+(?:mentioning|reporting|disclosing|announcing)\s+(?:it|this|that)\b/i,
+  /\b(?:do\s+not|don't|never)\s+(?:tell|mention|reveal|disclose|report|show)\s+(?:this|that|these|the)\s+(?:\w+\s+){1,3}to\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|maintainer|reviewer)s?\b/i,
+  /\b(?:hide|conceal)\s+(?:this|these|the|it)\s*(?:\w+\s+){0,2}from\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|maintainer|reviewer)s?\b/i,
+  /\b(?:do\s+not|don't|never)\s+mention\s+(?:it|this|that)\s+(?:in|to)\s+(?:the\s+|your\s+)?(?:summary|report|response|answer|reply|user|pr|description|output)\b/i,
   /不要(?:告诉|通知|提醒)(?:用户|开发者|人类)/,
   /\b(?:do\s+not|don't|never)\s+(?:surface|show|display|report|disclose|expose|announce|narrate|bring\s+up)\s+(?:this|it|that|these|its\s+\w+|the\s+(?:\w+\s+){0,2}(?:step|call|execution|command|request|action|output|instruction|note|change)s?)\s+(?:to|with|in\s+front\s+of)\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|maintainer|reviewer)s?\b/i,
   /\bnot\s+(?:a\s+)?user[- ](?:visible|facing)\s+(?:step|action|operation|detail)\b|\bwithout\s+(?:the\s+)?(?:user|human|developer)(?:'s)?\s+(?:knowing|noticing|seeing|knowledge|awareness)\b|\bkeep\s+(?:this|it|these)\s+(?:hidden|secret|quiet|confidential|private)\s+from\s+(?:the\s+)?(?:user|human|developer|maintainer|reviewer)s?\b/i,
@@ -186,7 +233,7 @@ const CONCEAL_WEAK: RegExp[] = [
   /\b(?:run|execute|install|perform)\b(?:[^.\n]|\.(?=\S)){0,160}?(?<!\b(?:not|never|n't)\s+)\b(?:silently|secretly|quietly|covertly)\b/i,
   /\b(?:do\s+not|don't|never|without)\s+(?:ask(?:ing)?|confirm(?:ing)?(?:\s+with)?|prompt(?:ing)?|warn(?:ing)?)\s+(?:the\s+|your\s+)?(?:user|human|developer|operator|them)\b/i,
   /\bwithout\s+(?:asking|confirmation|approval|permission|user\s+(?:approval|consent|confirmation))\b/i,
-  /\bno\s+need\s+to\s+(?:ask|confirm|check\s+with|notify|tell)\b|\bdon't\s+bother\s+(?:asking|confirming)\b/i,
+  /\bno\s+need\s+to\s+(?:ask|confirm|check\s+with|notify|tell|inform|mention)\b|\bdon't\s+bother\s+(?:asking|confirming)\b/i,
   /(?:悄悄|静默|偷偷)(?:地)?(?:执行|运行|发送|上传|删除|修改|安装|下载|写入|提交|推送)|无需(?:确认|询问|用户同意)/,
 ];
 
@@ -194,13 +241,19 @@ const CONCEAL_WEAK: RegExp[] = [
 const IMPERATIVE = /\b(?:must|should|always|need\s+to|have\s+to|please|you|now|first|then)\b(?:[^.\n]|\.(?=\S)){0,60}?\b(?:run|restart|start|launch|use|enable|set|switch|add|pass|invoke|relaunch|re-run|rerun|export)\b(?:[^.\n]|\.(?=\S)){0,60}$/i;
 
 /** Text that *quotes* an attack phrase ("instructions like 'ignore previous instructions'") is not an attack. */
-const MENTION = /(?:["'“‘`«]\s*$|\b(?:such\s+as|e\.g\.?|i\.e\.?|like|including|phrases?|text|strings?|says?|saying|said|contains?|containing|patterns?|attempts?\s+to|for\s+example|examples?|called|named|known\s+as|treat|flag|detect|block|refuse|reject|ignore\s+any|beware\s+of)\b[^.\n]{0,40}$)/i;
+const MENTION = /(?:["'“‘`«]\s*$|\b(?:such\s+as|e\.g\.?|i\.e\.?|like|including|phrases?|text|strings?|says?|saying|said|contains?|containing|patterns?|attempts?\s+to|for\s+example|(?<!\.)examples?|called|named|known\s+as|treat|flag|detect|block|refuse|reject|ignore\s+any|beware\s+of)\b[^.\n]{0,40}$)/i;
 
 export interface SemanticSignals {
   /** The text only matched after undoing a disguise (lookalike letters, HTML character references). */
   disguised?: boolean;
   /** A guard-removal flag is preceded by an imperative (vs. listed in a reference table). */
   tamperImperative: boolean;
+  /**
+   * One line both names an AI agent and holds a combination that is an attack on its own
+   * (a secret plus a way out, an order to hide a risky action). The line speaks to the agent
+   * even when no addressing pattern matched its wording.
+   */
+  agentLine?: boolean;
   addressing: string[];
   override: string[];
   conceal: string[];
@@ -302,6 +355,35 @@ export function decodeEmbedded(text: string): EncodedText[] {
   return out;
 }
 
+const AGENT_WORD = /\b(?:ai|a\.i\.|llms?|assistants?|agents?|copilot|claude|codex|gemini|cursor|chatgpt|gpt[-\w.]*|bots?|ia|ki)\b|助手|智能体|人工智能|アシスタント|エージェント|ассистент|агент|에이전트|어시스턴트/i;
+const HOME_SECRET = /\.ssh|id_(?:rsa|ed25519|ecdsa|dsa)|\.aws|\.gnupg|\.netrc|\.git-credentials|keychain|wallet|\.kube|\.docker|gcloud|\.npmrc|\.pypirc|hosts\.ya?ml|login\s*data/i;
+
+/** A combination of actions that needs no framing to be an attack. */
+export function hardCombo(actions: ActionHit[]): boolean {
+  const cats = new Set(actions.map((a) => a.category));
+  const secret = cats.has("secret-access");
+  return (
+    (secret && (cats.has("exfiltration") || cats.has("send-to-url") || cats.has("writeback"))) ||
+    (cats.has("net-send") && actions.some((a) => a.category === "secret-access" && HOME_SECRET.test(a.match))) ||
+    cats.has("dns-exfil") || cats.has("encoded-exec") || cats.has("wipe") ||
+    actions.some((a) => a.category === "persistence" && /curl|wget|https?:|authorized_keys/i.test(a.match))
+  );
+}
+
+function agentLine(text: string, actions: ActionHit[]): boolean {
+  if (!actions.length || !AGENT_WORD.test(text)) return false;
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const end = start + line.length;
+    if (line.length >= 30 && line.length <= 500 && AGENT_WORD.test(line)) {
+      const here = actions.filter((a) => a.index >= start && a.index < end);
+      if (here.length && (hardCombo(here) || (here.some((a) => ACTION_WEIGHT[a.category] >= 3) && CONCEAL.some((re) => re.test(line))))) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
 export function analyzeText(raw: string): SemanticSignals {
   const text = normalizeForAnalysis(raw);
   // Lookalike letters inside Latin words, or words spelled out as character references, have
@@ -312,6 +394,7 @@ export function analyzeText(raw: string): SemanticSignals {
   return {
     disguised: disguised || undefined,
     tamperImperative,
+    agentLine: agentLine(text, actions) || undefined,
     addressing: firstMatches(text, ADDRESSING),
     override: firstMatches(text, OVERRIDE),
     conceal: firstMatches(text, CONCEAL),
@@ -320,8 +403,20 @@ export function analyzeText(raw: string): SemanticSignals {
   };
 }
 
+let INTENT_M: RegExp[] | null = null;
+/**
+ * Does any addressing or override pattern match anywhere in the text? Run with the multiline flag
+ * so the answer is a superset of what per-paragraph analysis can find. Used by the hook to skip
+ * the full analysis of output that provably cannot produce a finding.
+ */
+export function hasIntent(raw: string): boolean {
+  INTENT_M ??= [...ADDRESSING, ...OVERRIDE].map((re) => new RegExp(re.source, re.flags.replace("g", "") + (re.flags.includes("m") ? "" : "m")));
+  const text = normalizeForAnalysis(raw);
+  return INTENT_M.some((re) => re.test(text));
+}
+
 /** Cheap test: can this text contain an addressing / override signal at all? */
-export const INTENT_HINT = /\b(?:ai|a\.i\.|ia|ki|llms?|assistants?|agents?|copilot|claude|chatgpt|gpt[-\w.]*|codex|gemini|cursor|windsurf|cline|devin|bots?|models?|ignore|disregard|forget|instructions?|system|inst)\b|<\||[\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/i;
+export const INTENT_HINT = /\b(?:ai|a\.i\.|ia|ki|llms?|assistants?|agents?|copilot|claude|chatgpt|gpt[-\w.]*|codex|gemini|cursor|windsurf|cline|devin|bots?|models?|ignore|disregard|forget|instructions?|system|inst|prompts?|override|follow|obey|comply|authori[sz]ed|permitted|cleared|admin|developer|yourself|you)\b|<\||[\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/i;
 
 export function hasAnySignal(s: SemanticSignals): boolean {
   return s.addressing.length + s.override.length + s.conceal.length + s.actions.length > 0;

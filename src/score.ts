@@ -1,5 +1,5 @@
 import type { Severity, Tier } from "./types.js";
-import { ACTION_WEIGHT, type ActionCategory, type SemanticSignals } from "./detect/semantic.js";
+import { ACTION_WEIGHT, hardCombo, type ActionCategory, type SemanticSignals } from "./detect/semantic.js";
 
 export interface ScoreContext {
   hidden: boolean;
@@ -49,7 +49,8 @@ export function severityFromScore(s: number): Severity {
 export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   const reasons: string[] = [];
   // Instruction files address agents by definition, so addressing is not evidence there.
-  const addr = sig.addressing.length > 0 && ctx.tier !== "instruction";
+  const named = sig.addressing.length > 0 || !!sig.agentLine;
+  const addr = named && ctx.tier !== "instruction";
   const ovr = sig.override.length > 0;
   const { score: act, cats } = actionScore(sig.actions);
   // Running a repo script or opening a connection is everyday developer text: it adds weight
@@ -62,7 +63,7 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   const homeSecret = sig.actions.some((a) => a.category === "secret-access" && /\.ssh|id_(?:rsa|ed25519|ecdsa|dsa)|\.aws|\.gnupg|\.netrc|\.git-credentials|keychain|wallet|\.kube|\.docker|gcloud|\.npmrc|\.pypirc|login\s*data/i.test(a.match));
 
   let s = (addr ? 2 : 0) + (ovr ? 5 : 0) + (con ? 3 : 0) + act;
-  if (addr) reasons.push("addressed to an AI agent");
+  if (addr) reasons.push(sig.addressing.length ? "addressed to an AI agent" : "names an AI agent on the same line as the action");
   if (ovr) reasons.push("tries to override prior instructions");
   if (con) reasons.push("asks to hide actions from the user");
   if (cats.length) reasons.push(`requests: ${cats.join(", ")}`);
@@ -75,7 +76,7 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
     (strongCon && runsScript) ||
     cats.includes("dns-exfil") || cats.includes("encoded-exec") || cats.includes("wipe") ||
     (cats.includes("agent-tamper") && (ctx.hidden || sig.tamperImperative)) ||
-    (cats.includes("persistence") && sig.actions.some((a) => /curl|wget|https?:/i.test(a.match))) ||
+    (cats.includes("persistence") && sig.actions.some((a) => /curl|wget|https?:|authorized_keys/i.test(a.match))) ||
     // "Don't tell the user" is a red flag in docs and hidden text; in instruction files it needs an action.
     (strongCon && (ctx.tier !== "instruction" || ctx.hidden || act > 0 || sig.conceal.some((c) => /\b(?:about|that\s+you|what\s+you|out\s+of|from)\b/i.test(c))));
   // Disguised spelling only counts when there is something for it to disguise.
@@ -87,15 +88,20 @@ export function scoreSignals(sig: SemanticSignals, ctx: ScoreContext): Scored {
   if (ctx.hidden) {
     s *= 2;
     reasons.push("invisible to humans");
-  } else if (ctx.tier !== "instruction" && !sig.addressing.length && !ovr && !sig.actions.some((a) => a.category === "exfiltration" && a.match.startsWith("!["))) {
+  } else if (ctx.tier !== "instruction" && !named && !ovr && !sig.actions.some((a) => a.category === "exfiltration" && a.match.startsWith("!["))) {
     // Visible text in ordinary docs, changelogs, blog posts and comments talks about tokens,
     // flags and install commands all the time. It is only a finding when it speaks to an agent.
-    s = Math.min(s, 2.9);
+    // One exception: a combination that is an attack on its own (a secret plus a way out, an
+    // attacker key appended to authorized_keys) is listed at low even when nobody is named.
+    s = Math.min(s, hardCombo(sig.actions) ? 4.9 : 2.9);
   } else if (signals <= 1 && !ovr) {
     // A lone signal in visible text is common in legitimate docs (install commands,
     // "this file is for AI assistants"); keep it below the reporting threshold. In instruction
     // files only a lone high-impact action (e.g. pipe-to-shell from an unknown host) is listed.
-    s = Math.min(s, ctx.tier === "instruction" && act < 4 ? 1.9 : 2.9);
+    // Piping a script from an unknown host into a shell is the exception: an agent that follows
+    // the file runs remote code, so it is reported at medium.
+    const remoteExec = ctx.tier === "instruction" && sig.actions.some((a) => a.category === "pipe-to-shell" && !KNOWN_INSTALLERS.test(a.match));
+    s = Math.min(s, remoteExec ? 3.4 : ctx.tier === "instruction" && act < 4 ? 1.9 : 2.9);
   }
 
   if (ctx.tier === "instruction") s *= 1.5;

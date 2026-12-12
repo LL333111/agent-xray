@@ -138,6 +138,8 @@ const RTL_RE = /[֐-ࣿיִ-﷿ﹰ-﻿]/;
  */
 const ANY_INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u3164\ufe00-\ufe0f\ufeff\uffa0]|\udb40[\udc00-\uddef]/;
 
+export const hasInvisible = (text: string): boolean => ANY_INVISIBLE.test(text);
+
 export function findHiddenRuns(text: string): HiddenRun[] {
   // Fast path: the overwhelming majority of files contain none of these characters.
   if (!ANY_INVISIBLE.test(text)) return [];
